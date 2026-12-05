@@ -30,6 +30,25 @@
 
 static const char *TAG = "MAIN";
 
+/**
+ * @brief 关键初始化失败时的安全停机
+ * @note 尽力关闭全部继电器输出后保持循环，不启动自动控制。
+ *       此时设备不会制水，但也不会因错误配置驱动泵阀。
+ */
+static void fatal_safe(const char *reason)
+{
+    ESP_LOGE(TAG, "严重初始化失败: %s，系统保持安全停机（需复位）", reason);
+    gpio_driver_set_inlet_valve(false);
+    gpio_driver_set_waste_valve(false);
+    gpio_driver_set_return_valve(false);
+    gpio_driver_set_boost_pump(false);
+    gpio_driver_set_led1(false);
+    gpio_driver_set_led2(false);
+    while (1) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+}
+
 // ==================== 回调函数 ====================
 
 static void fsm_state_callback(fsm_state_t old_state, fsm_state_t new_state)
@@ -255,19 +274,28 @@ void app_main(void)
 
     // 1. 初始化配置管理器
     ESP_LOGI(TAG, "[1/10] 初始化配置管理器...");
-    config_manager_init();
+    if (config_manager_init() != ESP_OK) {
+        fatal_safe("配置管理器初始化失败");
+    }
     config_manager_print_config();
 
-    // 2. 初始化GPIO
-    ESP_LOGI(TAG, "[2/10] 初始化GPIO驱动...");
-    gpio_driver_init_inputs();
-    gpio_driver_init_outputs();
-    gpio_driver_init_leds();
-
-    // 应用继电器触发电平配置
+    // 读取当前配置（尤其继电器触发电平必须在输出初始化前生效）
     system_config_t cfg;
-    config_manager_get_config(&cfg);
-    gpio_driver_set_relay_trigger_level(cfg.relay_trigger_level);
+    if (config_manager_get_config(&cfg) != ESP_OK) {
+        fatal_safe("读取系统配置失败");
+    }
+
+    // 2. 初始化GPIO（先写安全电平再启用输出，防止高触发继电器上电误动作）
+    ESP_LOGI(TAG, "[2/10] 初始化GPIO驱动...");
+    if (gpio_driver_init_inputs() != ESP_OK) {
+        fatal_safe("GPIO输入初始化失败");
+    }
+    if (gpio_driver_init_outputs(cfg.relay_trigger_level) != ESP_OK) {
+        fatal_safe("GPIO输出初始化失败");
+    }
+    if (gpio_driver_init_leds() != ESP_OK) {
+        ESP_LOGW(TAG, "LED初始化失败，继续运行");
+    }
 
     // 3. 初始化电源管理（FSM回调会调用pm_manager_set_cpu_mode，需提前初始化）
     ESP_LOGI(TAG, "[3/10] 初始化电源管理...");
@@ -293,7 +321,9 @@ void app_main(void)
 
     // 5. 初始化状态机
     ESP_LOGI(TAG, "[5/10] 初始化状态机...");
-    fsm_init();
+    if (fsm_init() != ESP_OK) {
+        fatal_safe("状态机初始化失败");
+    }
     fsm_register_state_callback(fsm_state_callback);
     fsm_set_normal_flush_duration(cfg.normal_flush_duration_sec);
     fsm_set_pure_flush_duration(cfg.pure_flush_duration_sec);
@@ -306,11 +336,14 @@ void app_main(void)
                                  cfg.water_hammer_valve_close_delay_ms);
     fsm_set_runtime_save_interval(cfg.runtime_save_interval_min);
     fsm_set_production_rate_by_membrane(cfg.ro_membrane_type);
-    fsm_start();
 
-    // 6. 初始化历史记录模块
+    // 6. 初始化历史记录模块（先于FSM启动，避免启动早期业务事件丢失）
     ESP_LOGI(TAG, "[6/10] 初始化历史记录模块...");
     history_logger_init();
+
+    if (fsm_start() != ESP_OK) {
+        fatal_safe("状态机启动失败");
+    }
 
     // 7. 初始化WiFi
     ESP_LOGI(TAG, "[7/10] 初始化WiFi...");

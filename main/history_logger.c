@@ -97,7 +97,7 @@ static void make_date_key(uint32_t date_val, char *buffer, size_t buffer_size)
 static uint32_t get_today_date(void)
 {
     time_t now = time(NULL);
-    if (now > 0) {
+    if (now > (time_t)1577836800UL) {  // 2020-01-01前视为NTP未同步
         // NTP已同步，使用真实日期
         struct tm tm_now;
         localtime_r(&now, &tm_now);
@@ -170,25 +170,114 @@ static void load_from_nvs(void)
     nvs_close(handle);
 }
 
-static esp_err_t save_daily_to_nvs(void)
+/**
+ * @brief 保存指定日期的每日统计（不依赖ctx.today，用于跨天结算昨日）
+ * @note 假定已持有ctx.mutex
+ */
+static esp_err_t save_daily_entry_locked(const daily_stats_t *stats)
 {
+    // date=0是boot_day第0天的有效key（"b000"），不能拒绝
+    if (!stats) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
     nvs_handle_t handle;
     esp_err_t err = nvs_open(NVS_NAMESPACE_DAILY, NVS_READWRITE, &handle);
     if (err != ESP_OK) {
         return err;
     }
 
-    char key[12];  // 足够容纳 "b999" 或 "d20991231"
-    make_date_key(ctx.today.date, key, sizeof(key));
-    err = nvs_set_blob(handle, key, &ctx.today, sizeof(daily_stats_t));
+    char key[12];
+    make_date_key(stats->date, key, sizeof(key));
+    err = nvs_set_blob(handle, key, stats, sizeof(daily_stats_t));
 
     esp_err_t ce = nvs_commit(handle);
     nvs_close(handle);
     if (err == ESP_OK) err = ce;
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "每日统计NVS写入失败: %s（脏标志保留，将重试）", esp_err_to_name(err));
+        ESP_LOGW(TAG, "每日统计NVS写入失败(%s): %s（脏标志保留，将重试）",
+                 key, esp_err_to_name(err));
     }
     return err;
+}
+
+static esp_err_t save_daily_to_nvs(void)
+{
+    return save_daily_entry_locked(&ctx.today);
+}
+
+/**
+ * @brief 读取指定日期的每日统计
+ * @note 假定已持有ctx.mutex
+ * @return ESP_OK找到并加载；ESP_ERR_NOT_FOUND无记录；其他为读取错误
+ */
+static esp_err_t load_daily_entry_locked(uint32_t date, daily_stats_t *out)
+{
+    if (!out) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    nvs_handle_t handle;
+    if (nvs_open(NVS_NAMESPACE_DAILY, NVS_READONLY, &handle) != ESP_OK) {
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    char key[12];
+    make_date_key(date, key, sizeof(key));
+    size_t len = sizeof(daily_stats_t);
+    daily_stats_t loaded;
+    esp_err_t err = nvs_get_blob(handle, key, &loaded, &len);
+    nvs_close(handle);
+
+    if (err == ESP_OK && len == sizeof(daily_stats_t) && loaded.date == date) {
+        memcpy(out, &loaded, sizeof(daily_stats_t));
+        return ESP_OK;
+    }
+    return (err == ESP_OK) ? ESP_ERR_INVALID_SIZE : err;
+}
+
+/**
+ * @brief 跨天结算：先保存昨日，再切换/加载新日期
+ * @note 假定已持有ctx.mutex。保存失败时保留昨日RAM/date/dirty，不删除任何key，
+ *       返回错误供调用方重试；成功后才切换日期。
+ * @param new_date 新日期
+ * @param saved_out 输出：是否实际写入昨日数据（可为NULL）
+ * @return ESP_OK成功（含昨日无数据无需保存）；其他=昨日保存失败，日期未切换
+ */
+static esp_err_t rollover_day_locked(uint32_t new_date, bool *saved_out)
+{
+    if (saved_out) *saved_out = false;
+    if (ctx.today.date == new_date) {
+        return ESP_OK;
+    }
+
+    bool has_data = (ctx.today.production_sec > 0 ||
+                     ctx.today.flush_count > 0 ||
+                     ctx.today.tds_sample_count > 0);
+
+    if (has_data) {
+        esp_err_t err = save_daily_entry_locked(&ctx.today);
+        if (err != ESP_OK) {
+            return err;  // 保留昨日数据与dirty，下次重试
+        }
+        if (saved_out) *saved_out = true;
+        ESP_LOGI(TAG, "跨天保存昨日统计: 制水%lu秒, 冲洗%lu次, TDS样本%u",
+                 (unsigned long)ctx.today.production_sec,
+                 (unsigned long)ctx.today.flush_count,
+                 ctx.today.tds_sample_count);
+    }
+
+    // 切换到新日期：若新日期已有NVS记录则加载，避免覆盖已有数据
+    daily_stats_t fresh = {0};
+    fresh.date = new_date;
+    if (load_daily_entry_locked(new_date, &fresh) != ESP_OK) {
+        memset(&fresh, 0, sizeof(fresh));
+        fresh.date = new_date;
+    }
+
+    ctx.today = fresh;
+    ctx.daily_stats_dirty = false;
+    return ESP_OK;
 }
 
 /**
@@ -201,7 +290,7 @@ static void cleanup_old_daily_stats(void)
 {
     // 计算保留截止日期（当前日期 - 保留天数）
     time_t now = time(NULL);
-    if (now <= 0) {
+    if (now <= (time_t)1577836800UL) {
         return;  // NTP未同步，无法计算日期
     }
     struct tm tm_cutoff;
@@ -512,12 +601,14 @@ esp_err_t history_update_daily_production(uint32_t seconds)
         return ESP_ERR_TIMEOUT;
     }
 
-    // 检查日期变化：只重置，不写入（由周期任务统一处理）
+    // 跨天先结算昨日；保存失败时保留昨日数据，不用今天的数据污染昨日
     uint32_t today = get_today_date();
     if (ctx.today.date != today) {
-        ctx.daily_stats_dirty = true;  // 标记昨天的脏数据待保存
-        memset(&ctx.today, 0, sizeof(daily_stats_t));
-        ctx.today.date = today;
+        esp_err_t err = rollover_day_locked(today, NULL);
+        if (err != ESP_OK) {
+            xSemaphoreGive(ctx.mutex);
+            return err;
+        }
     }
 
     ctx.today.production_sec += seconds;
@@ -537,12 +628,13 @@ esp_err_t history_increment_daily_flush(void)
         return ESP_ERR_TIMEOUT;
     }
 
-    // 检查日期变化：只重置，不写入
     uint32_t today = get_today_date();
     if (ctx.today.date != today) {
-        ctx.daily_stats_dirty = true;
-        memset(&ctx.today, 0, sizeof(daily_stats_t));
-        ctx.today.date = today;
+        esp_err_t err = rollover_day_locked(today, NULL);
+        if (err != ESP_OK) {
+            xSemaphoreGive(ctx.mutex);
+            return err;
+        }
     }
 
     ctx.today.flush_count++;
@@ -562,12 +654,13 @@ esp_err_t history_update_daily_tds(float tds_in, float tds_out)
         return ESP_ERR_TIMEOUT;
     }
 
-    // 检查日期变化：只重置，不写入
     uint32_t today = get_today_date();
     if (ctx.today.date != today) {
-        ctx.daily_stats_dirty = true;
-        memset(&ctx.today, 0, sizeof(daily_stats_t));
-        ctx.today.date = today;
+        esp_err_t err = rollover_day_locked(today, NULL);
+        if (err != ESP_OK) {
+            xSemaphoreGive(ctx.mutex);
+            return err;
+        }
     }
 
     // 更新移动平均（指数平滑）
@@ -583,6 +676,7 @@ esp_err_t history_update_daily_tds(float tds_in, float tds_out)
     }
     ctx.today.tds_in_avg = ctx.today.tds_in_avg * (1 - alpha) + tds_in * alpha;
     ctx.today.tds_out_avg = ctx.today.tds_out_avg * (1 - alpha) + tds_out * alpha;
+    ctx.daily_stats_dirty = true;
 
     xSemaphoreGive(ctx.mutex);
     return ESP_OK;
@@ -603,13 +697,20 @@ esp_err_t history_logger_force_save(void)
         ESP_LOGE(TAG, "force_save: mutex获取超时");
         return ESP_ERR_TIMEOUT;
     }
+    // 先处理跨天：成功保存昨日后才切换，避免把昨日数据写成今日/丢失
+    esp_err_t rerr = rollover_day_locked(get_today_date(), NULL);
     esp_err_t err1 = save_to_nvs();
-    esp_err_t err2 = save_daily_to_nvs();
+    esp_err_t err2 = ESP_OK;
+    if (rerr != ESP_OK) {
+        err2 = rerr;  // 昨日保存失败，保留daily_stats_dirty待重试
+    } else if (ctx.daily_stats_dirty) {
+        err2 = save_daily_to_nvs();
+    }
     // 仅保存成功才清除脏标志，失败保留以便重试
     if (err1 == ESP_OK) {
         ctx.history_dirty = false;
     }
-    if (err2 == ESP_OK) {
+    if (rerr == ESP_OK && err2 == ESP_OK) {
         ctx.daily_stats_dirty = false;
     }
     xSemaphoreGive(ctx.mutex);
@@ -644,9 +745,15 @@ esp_err_t history_logger_backup_all_daily_stats(daily_stats_backup_t **out_entri
     }
 
     uint32_t count = 0;
+    bool overflow = false;
+    bool corrupted = false;
     nvs_iterator_t it = NULL;
     esp_err_t res = nvs_entry_find(NVS_DEFAULT_PART_NAME, NVS_NAMESPACE_DAILY, NVS_TYPE_BLOB, &it);
-    while (res == ESP_OK && count < DAILY_STATS_BACKUP_MAX) {
+    while (res == ESP_OK) {
+        if (count >= DAILY_STATS_BACKUP_MAX) {
+            overflow = true;
+            break;
+        }
         nvs_entry_info_t info;
         if (nvs_entry_info(it, &info) == ESP_OK) {
             size_t len = sizeof(daily_stats_t);
@@ -655,13 +762,22 @@ esp_err_t history_logger_backup_all_daily_stats(daily_stats_backup_t **out_entri
                 strlcpy(buf[count].key, info.key, sizeof(buf[count].key));
                 count++;
             } else {
-                ESP_LOGW(TAG, "跳过损坏的每日统计键: %s (len=%zu)", info.key, len);
+                ESP_LOGE(TAG, "每日统计键损坏: %s (len=%zu)，中止备份（分区未动）", info.key, len);
+                corrupted = true;
+                break;
             }
         }
         res = nvs_entry_next(&it);
     }
     nvs_release_iterator(it);
     nvs_close(handle);
+
+    if (overflow || corrupted) {
+        free(buf);
+        *out_entries = NULL;
+        *out_count = 0;
+        return corrupted ? ESP_ERR_INVALID_STATE : ESP_ERR_NO_MEM;
+    }
 
     if (count == 0) {
         free(buf);
@@ -687,17 +803,22 @@ esp_err_t history_logger_restore_daily_stats(const daily_stats_backup_t *entries
     }
 
     uint32_t written = 0;
+    esp_err_t set_err = ESP_OK;
     for (uint32_t i = 0; i < count; i++) {
-        if (nvs_set_blob(handle, entries[i].key, &entries[i].stats, sizeof(daily_stats_t)) == ESP_OK) {
+        esp_err_t we = nvs_set_blob(handle, entries[i].key, &entries[i].stats, sizeof(daily_stats_t));
+        if (we == ESP_OK) {
             written++;
         } else {
-            ESP_LOGW(TAG, "每日统计恢复失败: %s", entries[i].key);
+            if (set_err == ESP_OK) set_err = we;
+            ESP_LOGW(TAG, "每日统计恢复失败: %s (%s)", entries[i].key, esp_err_to_name(we));
         }
     }
     err = nvs_commit(handle);
     nvs_close(handle);
 
     ESP_LOGI(TAG, "每日统计已恢复 %lu/%lu 条", (unsigned long)written, (unsigned long)count);
+    if (set_err != ESP_OK) return set_err;
+    if (written != count) return ESP_FAIL;
     return err;
 }
 
@@ -709,127 +830,56 @@ bool history_periodic_save(uint32_t min_interval_sec)
 
     uint64_t now_us = esp_timer_get_time();
     uint64_t elapsed_sec = (now_us - ctx.last_save_time) / 1000000ULL;
-
-    // 检查日期变化
     uint32_t today = get_today_date();
-
+    bool due = (min_interval_sec == 0) || (elapsed_sec >= min_interval_sec);
     bool did_save = false;
-    bool history_dirty = false;
-    bool daily_stats_dirty = false;
-    bool date_changed = false;
-    daily_stats_t today_copy;
 
-    // 先在mutex内读取状态和脏标志
-    if (xSemaphoreTake(ctx.mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-        history_dirty = ctx.history_dirty;
-        daily_stats_dirty = ctx.daily_stats_dirty;
-        date_changed = (ctx.today.date != today);
-        memcpy(&today_copy, &ctx.today, sizeof(daily_stats_t));
-        xSemaphoreGive(ctx.mutex);
-    } else {
+    if (xSemaphoreTake(ctx.mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
         return false;  // mutex获取失败，跳过本次保存
     }
 
-    // 保存历史记录（在mutex外执行NVS操作）
-    if (history_dirty && (date_changed || elapsed_sec >= min_interval_sec)) {
-        // 需要在mutex内读取records数据进行保存
-        if (xSemaphoreTake(ctx.mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-            // 仅保存成功才清除脏标志；失败保留以便下期间隔点重试
-            if (save_to_nvs() == ESP_OK) {
-                ctx.history_dirty = false;
-                did_save = true;
-                ESP_LOGD(TAG, "历史记录已保存（节流间隔%lu秒）", min_interval_sec);
-            }
-            xSemaphoreGive(ctx.mutex);
+    // 1. 跨天结算：先保存昨日，成功后才切换；失败保留昨日数据等待重试
+    bool date_changed = (ctx.today.date != today);
+    bool rollover_ok = true;
+    if (date_changed) {
+        bool saved_yesterday = false;
+        esp_err_t rerr = rollover_day_locked(today, &saved_yesterday);
+        if (rerr != ESP_OK) {
+            rollover_ok = false;
+            ESP_LOGW(TAG, "跨天结算失败，保留昨日统计待重试: %s", esp_err_to_name(rerr));
+        } else if (saved_yesterday) {
+            did_save = true;
+        }
+        // 清理过期数据与跨天结算分离，仅在成功切换后执行
+        if (rollover_ok) {
+            cleanup_old_daily_stats();
         }
     }
 
-    // 保存每日统计：仅在脏标志为真且有数据时保存
-    if (daily_stats_dirty) {
-        // 判断是否有实际数据
-        bool has_data = (today_copy.production_sec > 0 ||
-                         today_copy.flush_count > 0 ||
-                         today_copy.tds_sample_count > 0);
-
-        bool should_save = false;
-        if (date_changed) {
-            // 跨天：有数据才保存昨天的记录
-            should_save = has_data;
-        } else if (elapsed_sec >= min_interval_sec) {
-            // 正常节流：有数据就保存
-            should_save = has_data;
-        }
-
-        if (should_save) {
-            if (date_changed) {
-                ESP_LOGI(TAG, "跨天保存昨日统计: 制水%lu秒, 冲洗%lu次",
-                         today_copy.production_sec, today_copy.flush_count);
-            }
-            // 在mutex内保存并更新状态
-            if (xSemaphoreTake(ctx.mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-                bool saved = (save_daily_to_nvs() == ESP_OK);
-                // 跨天时重置今日数据（无论保存成败都执行，避免日期状态滞留）
-                if (date_changed) {
-                    uint32_t yesterday = ctx.today.date;
-                    char old_key[12];
-                    make_date_key(yesterday, old_key, sizeof(old_key));
-                    nvs_handle_t erase_handle;
-                    if (nvs_open(NVS_NAMESPACE_DAILY, NVS_READWRITE, &erase_handle) == ESP_OK) {
-                        esp_err_t ee = nvs_erase_key(erase_handle, old_key);
-                        esp_err_t ce = nvs_commit(erase_handle);
-                        nvs_close(erase_handle);
-                        if (ce == ESP_OK) {
-                            ESP_LOGI(TAG, "已清除昨日key: %s", old_key);
-                        } else if (ee != ESP_ERR_NVS_NOT_FOUND) {
-                            ESP_LOGW(TAG, "清除昨日key失败: %s", esp_err_to_name(ce));
-                        }
-                    }
-                    memset(&ctx.today, 0, sizeof(daily_stats_t));
-                    ctx.today.date = today;
-                    // 跨天时清理过期每日统计（防止NVS长期累积写满）
-                    cleanup_old_daily_stats();
-                }
-                // 仅保存成功才清除脏标志；失败保留以便下期间隔点重试
-                if (saved) {
-                    ctx.daily_stats_dirty = false;
-                }
-                xSemaphoreGive(ctx.mutex);
-            }
+    // 2. 历史记录：脏且到期（force时min_interval=0）才保存
+    if (ctx.history_dirty && (due || date_changed)) {
+        if (save_to_nvs() == ESP_OK) {
+            ctx.history_dirty = false;
             did_save = true;
-        } else if (date_changed && !has_data) {
-            // 昨天没有数据，跳过保存但清除旧key
-            uint32_t yesterday = today_copy.date;
-            char old_key[12];
-            make_date_key(yesterday, old_key, sizeof(old_key));
-            nvs_handle_t erase_handle;
-            if (nvs_open(NVS_NAMESPACE_DAILY, NVS_READWRITE, &erase_handle) == ESP_OK) {
-                esp_err_t ee = nvs_erase_key(erase_handle, old_key);
-                esp_err_t ce = nvs_commit(erase_handle);
-                nvs_close(erase_handle);
-                if (ce == ESP_OK) {
-                    ESP_LOGD(TAG, "已清除无数据key: %s", old_key);
-                } else if (ee != ESP_ERR_NVS_NOT_FOUND) {
-                    ESP_LOGW(TAG, "清除无数据key失败: %s", esp_err_to_name(ce));
-                }
-            }
-            // 重置今日数据
-            if (xSemaphoreTake(ctx.mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-                memset(&ctx.today, 0, sizeof(daily_stats_t));
-                ctx.today.date = today;
-                ctx.daily_stats_dirty = false;
-                // 无数据跨天同样清理过期key，保证清理无条件执行
-                cleanup_old_daily_stats();
-                xSemaphoreGive(ctx.mutex);
-            }
+            ESP_LOGD(TAG, "历史记录已保存（节流间隔%lu秒）", min_interval_sec);
+        }
+    }
+
+    // 3. 今日统计：跨天保存失败时不得把昨日数据当作今日写入
+    if (rollover_ok && ctx.daily_stats_dirty && due) {
+        bool has_data = (ctx.today.production_sec > 0 ||
+                         ctx.today.flush_count > 0 ||
+                         ctx.today.tds_sample_count > 0);
+        if (has_data && save_daily_to_nvs() == ESP_OK) {
+            ctx.daily_stats_dirty = false;
+            did_save = true;
         }
     }
 
     if (did_save) {
-        if (xSemaphoreTake(ctx.mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-            ctx.last_save_time = now_us;
-            xSemaphoreGive(ctx.mutex);
-        }
+        ctx.last_save_time = now_us;
     }
+    xSemaphoreGive(ctx.mutex);
 
     return did_save;
 }
@@ -844,11 +894,15 @@ esp_err_t history_get_today_stats(daily_stats_t *stats)
         return ESP_ERR_TIMEOUT;
     }
 
-    // 检查日期变化
+    // 检查日期变化：查询不得无声清零；保存失败时返回错误，保留昨日数据
     uint32_t today = get_today_date();
     if (ctx.today.date != today) {
-        memset(&ctx.today, 0, sizeof(daily_stats_t));
-        ctx.today.date = today;
+        esp_err_t err = rollover_day_locked(today, NULL);
+        if (err != ESP_OK) {
+            xSemaphoreGive(ctx.mutex);
+            ESP_LOGW(TAG, "获取今日统计: 跨天结算失败: %s", esp_err_to_name(err));
+            return err;
+        }
     }
 
     memcpy(stats, &ctx.today, sizeof(daily_stats_t));

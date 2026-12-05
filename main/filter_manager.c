@@ -69,6 +69,11 @@ static struct {
     // 每级滤芯独立累加器，重置时仅清除对应滤芯的累加器
     uint32_t filter_accumulator_ml[FILTER_COUNT];  // 每级滤芯独立累加器(mL)
 
+    // 全局总量余量：每个流量增量只累计一次，避免在五级循环中重复加总
+    // total_water_used/total_production_water 为整升历史基线，余量单独持久化
+    uint32_t total_pre_ml;   // 前三级总过水量余量(mL)
+    uint32_t total_post_ml;  // 后两级总制水量余量(mL)
+
     // RO制水速率（升/小时）
     float production_rate_lph;
 
@@ -92,6 +97,8 @@ static struct {
     .total_water_used = 0,
     .total_production_water = 0,
     .filter_accumulator_ml = {0, 0, 0, 0, 0},  // 五级滤芯独立累加器初始化为0
+    .total_pre_ml = 0,
+    .total_post_ml = 0,
     .production_rate_lph = 12.0f,  // 默认汇通75G
     .waste_flow_lph = 18.0f,       // 默认300CC (300*60/1000)
     .pump_flow_lph = 33.0f,        // 默认三角洲50G增压泵 (0.55L/min × 60)
@@ -151,6 +158,14 @@ static void load_from_nvs(void)
 
     // 加载总制水量（新增字段，不存在时使用默认值0）
     nvs_get_u32(handle, "total_prod", &fctx.total_production_water);
+
+    // 加载全局总量余量（新字段，旧固件不存在时从0开始，不从滤芯余量反推）
+    if (nvs_get_u32(handle, "tpre_ml", &fctx.total_pre_ml) != ESP_OK) {
+        fctx.total_pre_ml = 0;
+    }
+    if (nvs_get_u32(handle, "tpost_ml", &fctx.total_post_ml) != ESP_OK) {
+        fctx.total_post_ml = 0;
+    }
 
     // 加载累加器（新格式：每级滤芯独立）
     bool has_new_acc = false;
@@ -254,8 +269,9 @@ static void load_from_nvs(void)
     recalc_water_percentages_locked();
 
     nvs_close(handle);
-    ESP_LOGI(TAG, "滤芯数据已加载: 总用水%luL, 总制水%luL, 累加器[%lu,%lu,%lu,%lu,%lu]mL",
-             fctx.total_water_used, fctx.total_production_water,
+    ESP_LOGI(TAG, "滤芯数据已加载: 总用水%luL(+%lumL), 总制水%luL(+%lumL), 累加器[%lu,%lu,%lu,%lu,%lu]mL",
+             fctx.total_water_used, fctx.total_pre_ml,
+             fctx.total_production_water, fctx.total_post_ml,
              fctx.filter_accumulator_ml[0], fctx.filter_accumulator_ml[1], fctx.filter_accumulator_ml[2],
              fctx.filter_accumulator_ml[3], fctx.filter_accumulator_ml[4]);
 }
@@ -281,6 +297,8 @@ static esp_err_t save_to_nvs_locked(void)
 
     NVS_SET_CHK(nvs_set_u32(handle, "total_water", fctx.total_water_used));
     NVS_SET_CHK(nvs_set_u32(handle, "total_prod", fctx.total_production_water));  // 保存总制水量
+    NVS_SET_CHK(nvs_set_u32(handle, "tpre_ml", fctx.total_pre_ml));
+    NVS_SET_CHK(nvs_set_u32(handle, "tpost_ml", fctx.total_post_ml));
 
     // 保存独立累加器（新格式）
     for (int i = 0; i < FILTER_COUNT; i++) {
@@ -333,6 +351,14 @@ static esp_err_t save_to_nvs_locked(void)
 
 // ==================== 辅助函数（假定已持有锁） ====================
 
+// 2020-01-01：早于该时间认为墙钟未同步（与load_from_nvs的校验一致）
+#define FILTER_WALL_CLOCK_VALID_EPOCH  1577836800UL
+
+static bool filter_wall_clock_valid(time_t now_sec)
+{
+    return (uint64_t)now_sec > (uint64_t)FILTER_WALL_CLOCK_VALID_EPOCH;
+}
+
 /**
  * @brief 在NTP同步后回补滤芯重置时间戳
  * @note 假定已持有锁，初始化时last_reset_time=0表示未同步
@@ -340,7 +366,7 @@ static esp_err_t save_to_nvs_locked(void)
 static void fixup_filter_time_on_ntp_sync_locked(void)
 {
     time_t now_sec = time(NULL);
-    if (now_sec <= 1) return;  // NTP仍未同步
+    if (!filter_wall_clock_valid(now_sec)) return;  // NTP仍未同步
 
     bool fixed = false;
     for (int i = 0; i < FILTER_COUNT; i++) {
@@ -393,8 +419,8 @@ static void update_filter_time_percentage_locked(void)
     time_t now_sec = time(NULL);
     uint64_t boot_elapsed_sec = 0;
 
-    // 与fixup函数保持一致，使用<=1判断NTP是否同步
-    if (now_sec <= 1) {
+    // 与fixup函数保持一致，使用2020-01-01阈值判断墙钟是否有效
+    if (!filter_wall_clock_valid(now_sec)) {
         boot_elapsed_sec = (uint64_t)(esp_timer_get_time() / 1000000ULL);
         ESP_LOGD(TAG, "NTP未同步，使用启动时间估算滤芯日历寿命");
     }
@@ -441,46 +467,54 @@ static void update_filter_time_percentage_locked(void)
 }
 
 /**
- * @brief 提交累加器中的水量到各滤芯
- * @note 假定已持有锁，将累加器水量分配给所有对应滤芯
+ * @brief 提交累加器中的整升水量
+ * @note 假定已持有锁。每级滤芯只更新自己的used_liters；两个全局总量分别只由
+ *       total_pre_ml/total_post_ml 进位一次，绝不在五级循环内重复累加。
  * @return true 本次有实际水量提交（>=1L）
  */
 static bool commit_accumulators_locked(void)
 {
     bool did_commit = false;
 
-    // 逐个滤芯提交独立累加器
+    // 1. 每级滤芯提交自己的独立累加器
     for (int i = 0; i < FILTER_COUNT; i++) {
         if (fctx.filter_accumulator_ml[i] >= ACCUMULATOR_COMMIT_THRESHOLD) {
             did_commit = true;
             uint32_t liters = fctx.filter_accumulator_ml[i] / 1000;
             fctx.filter_accumulator_ml[i] %= 1000;
 
-            // 增加该滤芯已用水量（检查溢出）
             if (UINT32_MAX - fctx.filters[i].used_liters >= liters) {
                 fctx.filters[i].used_liters += liters;
             } else {
-                // 溢出保护：设置最大值并输出警告
                 ESP_LOGW(TAG, "滤芯%d已用水量溢出，设置为最大值", i + 1);
                 fctx.filters[i].used_liters = UINT32_MAX;
             }
+        }
+    }
 
-            // 累加到总用水量/制水量（检查溢出）
-            if (i <= 2) {  // 前三级计入总用水量
-                if (UINT32_MAX - fctx.total_water_used >= liters) {
-                    fctx.total_water_used += liters;
-                } else {
-                    ESP_LOGW(TAG, "总用水量溢出，设置为最大值");
-                    fctx.total_water_used = UINT32_MAX;
-                }
-            } else {  // 后两级计入总制水量
-                if (UINT32_MAX - fctx.total_production_water >= liters) {
-                    fctx.total_production_water += liters;
-                } else {
-                    ESP_LOGW(TAG, "总制水量溢出，设置为最大值");
-                    fctx.total_production_water = UINT32_MAX;
-                }
-            }
+    // 2. 前三级总过水量：每个pre输入只累计一次
+    uint32_t pre_liters = fctx.total_pre_ml / 1000;
+    if (pre_liters > 0) {
+        did_commit = true;
+        fctx.total_pre_ml %= 1000;
+        if (UINT32_MAX - fctx.total_water_used >= pre_liters) {
+            fctx.total_water_used += pre_liters;
+        } else {
+            ESP_LOGW(TAG, "总用水量溢出，设置为最大值");
+            fctx.total_water_used = UINT32_MAX;
+        }
+    }
+
+    // 3. 后两级总制水量：每个post输入只累计一次
+    uint32_t post_liters = fctx.total_post_ml / 1000;
+    if (post_liters > 0) {
+        did_commit = true;
+        fctx.total_post_ml %= 1000;
+        if (UINT32_MAX - fctx.total_production_water >= post_liters) {
+            fctx.total_production_water += post_liters;
+        } else {
+            ESP_LOGW(TAG, "总制水量溢出，设置为最大值");
+            fctx.total_production_water = UINT32_MAX;
         }
     }
 
@@ -489,7 +523,8 @@ static bool commit_accumulators_locked(void)
 
 /**
  * @brief 强制提交指定滤芯的全部累加器水量（包括<1L余数）
- * @note 用于重置滤芯前，确保不丢失水量。余数向上舍入到1L（只要有余数就进位）。
+ * @note 用于重置滤芯前，确保该级已用水量不丢失。余数向上舍入到1L。
+ *       只更新该滤芯used_liters，不修改两个全局总量及其余量。
  * @param filter_idx 滤芯索引
  */
 static void force_commit_accumulator_locked(int filter_idx)
@@ -497,14 +532,10 @@ static void force_commit_accumulator_locked(int filter_idx)
     uint32_t ml = fctx.filter_accumulator_ml[filter_idx];
     if (ml == 0) return;
 
-    // 整升数
     uint32_t liters = ml / 1000;
-
-    // 余数向上舍入到1L（只要有余数就进位，确保不丢失水量）
     uint32_t remainder = ml % 1000;
     uint32_t total_liters = liters + (remainder > 0 ? 1 : 0);
 
-    // 检查溢出并更新used_liters
     if (UINT32_MAX - fctx.filters[filter_idx].used_liters >= total_liters) {
         fctx.filters[filter_idx].used_liters += total_liters;
     } else {
@@ -512,24 +543,6 @@ static void force_commit_accumulator_locked(int filter_idx)
         ESP_LOGW(TAG, "滤芯%d已用水量溢出，设置为最大值", filter_idx + 1);
     }
 
-    // 累加到总用水量/制水量（检查溢出）
-    if (filter_idx <= 2) {  // 前三级计入总用水量
-        if (UINT32_MAX - fctx.total_water_used >= total_liters) {
-            fctx.total_water_used += total_liters;
-        } else {
-            ESP_LOGW(TAG, "总用水量溢出，设置为最大值");
-            fctx.total_water_used = UINT32_MAX;
-        }
-    } else {  // 后两级计入总制水量
-        if (UINT32_MAX - fctx.total_production_water >= total_liters) {
-            fctx.total_production_water += total_liters;
-        } else {
-            ESP_LOGW(TAG, "总制水量溢出，设置为最大值");
-            fctx.total_production_water = UINT32_MAX;
-        }
-    }
-
-    // 清零累加器
     fctx.filter_accumulator_ml[filter_idx] = 0;
     fctx.save_needed = true;
 
@@ -587,7 +600,7 @@ esp_err_t filter_mgr_init(void)
 
     // 如果NTP已同步，修正时间戳（需在initialized=true之后，其他任务可能已开始调用）
     time_t now_after = time(NULL);
-    if (now_after > 1) {
+    if (filter_wall_clock_valid(now_after)) {
         fixup_filter_time_on_ntp_sync_locked();
     }
 
@@ -602,14 +615,7 @@ esp_err_t filter_mgr_deinit(void)
         return ESP_OK;
     }
 
-    // 强制提交所有滤芯的累加器余数（防止断电丢失）
-    LOCK_GET(100);
-    for (int i = 0; i < FILTER_COUNT; i++) {
-        force_commit_accumulator_locked(i);
-    }
-    LOCK_GIVE();
-
-    // 保存未写入的数据
+    // 保存未写入的数据（含不足1L余量，保持mL精度，不强制进位）
     if (fctx.save_needed) {
         LOCK_GET(100);
         save_to_nvs_locked();
@@ -656,7 +662,7 @@ esp_err_t filter_mgr_update_water_usage_dual(float pre_liters, float post_liters
     uint32_t pre_ml = (uint32_t)(pre_liters * 1000.0f);  // 升转毫升
     uint32_t post_ml = (uint32_t)(post_liters * 1000.0f);
 
-    // 前三级各自累加（串联关系，每级都处理相同水量）
+    // 前三级各自累加（串联关系，每级都处理相同水量）；全局余量只加一次
     if (pre_ml > 0) {
         for (int i = 0; i <= 2; i++) {
             if (UINT32_MAX - fctx.filter_accumulator_ml[i] >= pre_ml) {
@@ -665,8 +671,13 @@ esp_err_t filter_mgr_update_water_usage_dual(float pre_liters, float post_liters
                 fctx.filter_accumulator_ml[i] = UINT32_MAX;  // 防止溢出
             }
         }
+        if (UINT32_MAX - fctx.total_pre_ml >= pre_ml) {
+            fctx.total_pre_ml += pre_ml;
+        } else {
+            fctx.total_pre_ml = UINT32_MAX;
+        }
     }
-    // 后两级各自累加（串联关系，每级都处理相同水量）
+    // 后两级各自累加（串联关系，每级都处理相同水量）；全局余量只加一次
     if (post_ml > 0) {
         for (int i = 3; i <= 4; i++) {
             if (UINT32_MAX - fctx.filter_accumulator_ml[i] >= post_ml) {
@@ -675,16 +686,21 @@ esp_err_t filter_mgr_update_water_usage_dual(float pre_liters, float post_liters
                 fctx.filter_accumulator_ml[i] = UINT32_MAX;
             }
         }
+        if (UINT32_MAX - fctx.total_post_ml >= post_ml) {
+            fctx.total_post_ml += post_ml;
+        } else {
+            fctx.total_post_ml = UINT32_MAX;
+        }
     }
 
-    // 提交累加器（>=1L时提交），仅在实际提交时设置脏标志
-    bool did_commit = commit_accumulators_locked();
+    // 提交整升部分
+    (void)commit_accumulators_locked();
 
     // 更新时间维度寿命
     update_filter_time_percentage_locked();
 
-    // 仅在实际提交水量时标记需要保存（减少无意义脏标志）
-    if (did_commit) {
+    // 任意有效mL输入都标脏：不足1L的余量也必须随周期保存/计划重启保存持久化
+    if (pre_ml > 0 || post_ml > 0) {
         fctx.save_needed = true;
     }
 
@@ -805,7 +821,7 @@ esp_err_t filter_mgr_reset_filter(filter_type_t filter_type)
 
     // 重置指定滤芯
     time_t now_sec = time(NULL);
-    uint32_t reset_time = (now_sec > 1) ? (uint32_t)now_sec : 0;
+    uint32_t reset_time = filter_wall_clock_valid(now_sec) ? (uint32_t)now_sec : 0;
 
     // 设置基线：记录重置时的累计总量，使 effective_used = 0 → percentage = 100%
     // 前三级用 total_water_used，后两级用 total_production_water
@@ -835,14 +851,13 @@ esp_err_t filter_mgr_reset_all_filters(void)
 {
     LOCK_GET(100);
 
-    // 先提交所有累加器余数（<1L部分向上舍入计入total_water_used/total_production_water）
-    // 确保重置时不丢失水量统计（与filter_mgr_reset_filter行为一致）
+    // 先提交各级滤芯自身的余数（只更新该级used_liters，不修改全局总量）
     for (int i = 0; i < FILTER_COUNT; i++) {
         force_commit_accumulator_locked(i);
     }
 
     time_t now_sec = time(NULL);
-    uint32_t reset_time = (now_sec > 1) ? (uint32_t)now_sec : 0;
+    uint32_t reset_time = filter_wall_clock_valid(now_sec) ? (uint32_t)now_sec : 0;
 
     for (int i = 0; i < FILTER_COUNT; i++) {
         // 设置基线：记录重置时的累计总量，使 effective_used = 0 → percentage = 100%

@@ -60,7 +60,8 @@ WaterPurifier/
 │   │   ├── config_manager.h       # 配置管理器接口
 │   │   ├── ota_update.h           # OTA升级接口
 │   │   ├── pm_manager.h           # 电源管理接口
-│   │   └── history_logger.h       # 历史记录接口
+│   │   ├── history_logger.h       # 历史记录接口
+│   │   └── log_ring.h             # 日志环形缓冲/一致快照接口
 │   │
 │   ├── main.c                     # 主程序入口
 │   ├── water_purifier_fsm.c       # 状态机实现（8状态FSM）
@@ -74,6 +75,7 @@ WaterPurifier/
 │   ├── ota_update.c               # OTA固件升级
 │   ├── pm_manager.c               # 电源管理（CPU频率/TX功率/堆监控）
 │   ├── history_logger.c           # 历史记录+每日统计
+│   ├── log_ring.c                 # 8KB日志环形缓冲/一致快照/HTML有界格式化
 │   │
 │   ├── CMakeLists.txt             # 构建配置
 │   └── idf_component.yml          # 组件依赖（mDNS）
@@ -406,7 +408,7 @@ float filter_mgr_get_waste_flow_lph(void);
 | STANDBY | 全部关闭 | 有水+需制水确认(5s)+!standby_manual→PRODUCTION，无水→SHORTAGE，漏水→LEAK |
 | PRODUCTION | 进水阀+增压泵（开阀→延时→泵，废水阀关） | 压力桶满确认(5s)→TANK_FULL，缺水→SHORTAGE，漏水→LEAK，超时→STOP |
 | TANK_FULL | 无（瞬时过渡） | 无条件→NORMAL_FLUSH |
-| NORMAL_FLUSH | 进水阀+废水阀+增压泵（自适应水锤流程） | 完成→PURE_FLUSH，缺水→SHORTAGE，漏水→LEAK |
+| NORMAL_FLUSH | 进水阀+废水阀+增压泵（自适应水锤流程）；换芯模式连续运行不切纯水 | 普通完成→PURE_FLUSH，换芯完成/待机→STANDBY，换芯缺水→锁存STOP，普通缺水→SHORTAGE，漏水→LEAK |
 | PURE_FLUSH | 回水阀+废水阀（停泵→延时→关进水阀→延时→开回水阀+废水阀） | 完成→STANDBY，用户用水→STANDBY，缺水→SHORTAGE，漏水→LEAK |
 | WATER_SHORTAGE | 全部关闭 | 有水→STANDBY，漏水→LEAK |
 | LEAK_ALARM | 全部关闭 | 手动复位→STANDBY |
@@ -426,9 +428,13 @@ float filter_mgr_get_waste_flow_lph(void);
 
 **水满/需水确认**: 压力桶开关信号需持续 `tank_confirm_time_sec`（默认5秒，管理页"水满确认"可调）才生效——制水态确认水满（防泵脉动/水锤颤动误判提前水满），待机态确认需水；确认计时在进入所属状态时复位。
 
-**换芯冲洗**: 网页"换芯冲洗"触发1小时连续冲洗（不切纯水），可提前通过"待机"中断。不计入冲洗周期数，但冲洗时间/每日冲洗次数/前三级过水量仍正常统计。
+**换芯冲洗**: 网页"换芯冲洗"触发连续普通冲洗（默认3600秒，不切纯水）。只在开始时执行一次水锤时序，泵/废水阀运行期间保持开启，不再按常规冲洗时长周期性启停；可提前通过"待机"、普通冲洗或纯水洗膜中断。不计入冲洗周期数，冲洗时间/每日冲洗次数/前三级过水量在退出时按泵实际运行时长结算一次。换芯中确认缺水立即停泵并进入锁存STOP，供水恢复不自动退出，仅"复位"可解除；漏水仍进入LEAK_ALARM并启用GPIO急停。
 
-**停止历史**: 循环缓冲区16条记录，uint32索引按 %16 取模写入。
+**命令准入**: STOP/LEAK_ALARM只能由RESET退出；GO_STANDBY/SHUTDOWN在锁存状态被拒绝；普通/纯水/换芯冲洗仅接受待机或冲洗类状态；制水、水满、缺水状态启动换芯返回错误。网页控制API传播真实错误（409/503），不再无条件成功。
+
+**状态快照**: `fsm_get_snapshot()` 一次返回主状态、换芯模式、水锤相位、防抖输入、换芯已运行/剩余秒数；Web/MQTT只读快照，FSM是GPIO防抖状态的唯一采样推进者。
+
+**停止历史**: 统一写入 `history_logger`（`history_log_stop`/`history_log_leak_alarm`，只标脏等周期保存），不再维护FSM私有第二套RAM环。
 
 **事件驱动**: FSM通过FreeRTOS事件队列接收外部命令，`fsm_force_standby()` 改用事件队列而非直接修改状态，避免跨线程竞态。
 
@@ -455,7 +461,7 @@ typedef struct {
 400G -> 62.4 L/h  (1.04 L/min)
 ```
 
-**数据保存（间隔点统一写入）**: 保存间隔内运行数据变化（FSM统计/滤芯水量/历史事件/每日统计）仅标记脏标志，不写NVS；FSM任务循环按配置的保存间隔（默认120分钟，可选10/60/120/240/360/720/1440分钟）到点统一调用 `config_manager_periodic_save_all()`，全链路脏标志门控（FSM统计值变才标config脏→config_dirty→save_needed→history_dirty/daily_stats_dirty）——脏才写，无脏跳过等待下一间隔点，不产生任何NVS写入，以间隔换Flash寿命。网页重启、OTA成功、恢复factory、回滚 4 条计划重启路径在 `esp_restart()` 前调用 `config_manager_save_all_dirty()`（非常规写入源，仅在确有脏数据时落盘一次），防止重启发生在间隔中途丢失未到期数据。用户操作（配置修改/滤芯重置/历史清除）即时写入，不经过保存间隔。
+**数据保存（间隔点统一写入）**: 保存间隔内运行数据变化（FSM统计/滤芯水量/历史事件/每日统计）仅标记脏标志，不写NVS；FSM任务循环按配置的保存间隔（默认120分钟，可选10/60/120/240/360/720/1440分钟）到点统一调用 `config_manager_periodic_save_all()`，全链路脏标志门控（FSM统计值变才标config脏→config_dirty→save_needed→history_dirty/daily_stats_dirty）——脏才写，无脏跳过等待下一间隔点，不产生任何NVS写入，以间隔换Flash寿命。网页重启、OTA成功、恢复factory、回滚 4 条计划重启路径统一执行：`fsm_prepare_for_restart()`在FSM任务上下文结算当前周期、关输出、进入`maintenance_hold`安全待机并同步统计→`config_manager_save_all_dirty()`（返回esp_err_t，聚合config/filter含mL余量/history）→全部成功才`esp_restart()`；任一失败取消重启、撤销OTA待应用分区并保持安全待机。用户操作（配置修改/滤芯重置/历史清除）即时写入，不经过保存间隔。配置保存使用`change_generation`快照代次，保存期间有新修改则保留脏标志。
 
 **水量统计公共函数**: `accumulate_production_water()` 和 `accumulate_flush_water()` 提取了制水/冲洗水量的计算逻辑（流量计算、滤芯累加、计时器清除），消除了 `transition_to`、`execute_standby`、`execute_tank_full`、`execute_normal_flush` 和事件处理器中的 6+ 处重复代码。
 
@@ -609,12 +615,13 @@ esp_err_t mqtt_client_set_config(const mqtt_config_t *config);
 - 启用认证时强制设置用户名（≥3字符）和密码（≥4字符）
 
 **日志缓冲区实现**:
-- 8KB环形缓冲区 `s_log_buf[LOG_BUF_SIZE]`，存储ESP-IDF原始日志
-- `log_vprintf_hook()` 通过 `esp_log_set_vprintf()` 拦截所有 `ESP_LOG*` 输出
+- 8KB环形缓冲区与钩子位于 `log_ring.c`（`LOG_RING_SIZE`），Web只消费 `log_ring_snapshot()` 的一致线性快照
+- `log_vprintf_hook()` 通过 `esp_log_set_vprintf()` 拦截所有 `ESP_LOG*` 输出；`va_copy`格式化副本，原始`va_list`留给串口
 - 日志拦截器在初始化最开始启动，捕获全部初始化日志
-- `handle_log_debug()` 简单正向读取（旧→新），最新日志显示在底部，使用分块流式传输（1KB chunk），避免大块内存分配
-- 日志时间戳格式 `[yyyy-mm-dd hh:mm:ss]`，SNTP同步后由HTTP handler将启动毫秒时间戳转换为墙钟时间
-- 内存检查：1KB chunk缓冲区动态分配失败时返回错误消息
+- `handle_log_debug()` 从快照提取最近200行，使用分块流式传输（1KB chunk）；HTML行格式化由 `log_ring_format_html_line()` 做有界转义，最坏`&`展开也不越界
+- 日志时间戳格式 `[yyyy-mm-dd hh:mm:ss]`，SNTP同步后按“当前墙钟-日志年龄”换算，保留`strtoll`解析避免24.86天冻结，uint32回绕减法覆盖49.7天
+- 前端自动刷新使用 AbortController+请求序号，慢/旧响应不会覆盖新日志；HTTP错误不清空已有内容
+- 内存检查：8KB快照+1KB chunk动态分配失败时返回错误消息
 
 **HTTP服务器配置**:
 - 任务栈: 8KB（日志改流式输出后由20KB降至8KB）
@@ -762,7 +769,7 @@ typedef struct {
 
 **NVS字符串终止保护**: `nvs_get_str()` 读取后强制添加 `\0` 终止符，防止NVS数据损坏导致缓冲区溢出。
 
-**统一周期保存**: `config_manager_periodic_save_all()` 协调系统配置、滤芯数据、历史记录三个模块的脏数据批量保存。通过 `#include "filter_manager.h"` 和 `#include "history_logger.h"` 引入其他模块的保存函数声明（不使用 extern），确保模块化设计。`config_manager_save_all_dirty()` 在此基础上先同步FSM运行统计（`fsm_force_save_runtime()`），用于计划重启（网页重启/OTA/恢复factory/回滚）前的即时保存，全链路脏标志门控，无脏零写入。
+**统一周期保存**: `config_manager_periodic_save_all()` 协调系统配置、滤芯数据、历史记录三个模块的脏数据批量保存。通过 `#include "filter_manager.h"` 和 `#include "history_logger.h"` 引入其他模块的保存函数声明（不使用 extern），确保模块化设计。`config_manager_save_all_dirty()` 返回 `esp_err_t`，聚合config/filter（强制写入所有mL余量）/history的真实结果，**不再反向调用FSM**；计划重启前必须先调用`fsm_prepare_for_restart()`（FSM任务内结算当前制水/冲洗、同步统计、进入安全待机）。全链路脏标志门控，NVS相同值自动跳过。
 
 **NVS命名空间**:
 
@@ -799,9 +806,9 @@ bool config_manager_has_mqtt_config(void);
 
 // 周期保存
 bool config_manager_periodic_save_all(uint32_t min_interval_sec);
-void config_manager_save_all_dirty(void);
-void config_manager_sync_fsm_stats(uint32_t prod_cycles, uint32_t flush_cycles,
-                                   uint64_t prod_time_sec, uint64_t flush_time_sec);
+esp_err_t config_manager_save_all_dirty(void);
+esp_err_t config_manager_sync_fsm_stats(uint32_t prod_cycles, uint32_t flush_cycles,
+                                        uint64_t prod_time_sec, uint64_t flush_time_sec);
 void config_manager_get_fsm_stats(uint32_t *prod_cycles, uint32_t *flush_cycles,
                                   uint64_t *prod_time_sec, uint64_t *flush_time_sec);
 ```
@@ -816,7 +823,7 @@ void config_manager_get_fsm_stats(uint32_t *prod_cycles, uint32_t *flush_cycles,
 1. `ota_update_begin()`: 获取OTA分区，初始化写入句柄
 2. `ota_update_write()`: 流式写入固件（直接调用esp_ota_write，无固定缓冲区），首次接收时用512字节init_buf解析镜像头
 3. `ota_update_end()`: 验证镜像，设置启动分区，取消回滚倒计时
-4. Reboot: `config_manager_save_all_dirty()` 保存脏数据后 `esp_restart()` 重启进入新固件
+4. Reboot: `fsm_prepare_for_restart()`结算并进入安全待机 → `config_manager_save_all_dirty()`聚合保存 → 成功才`esp_restart()`；失败则撤销待应用启动分区并保持安全待机
 
 **版本检测**: 使用 `sscanf()` 解析 major.minor.patch 数值进行语义化版本比较（避免字符串字典序问题，如 "1.0.10" < "1.0.9"）。同版本固件允许升级（输出警告日志，用于修复bug或更新构建日期）。
 
@@ -900,7 +907,7 @@ esp_err_t pm_manager_check_heap(void);
 1. `history_add_record()` 仅标记 `history_dirty`，不立即写NVS
 2. `history_update_daily_*()` 仅标记 `daily_stats_dirty`
 3. `history_periodic_save()` 由FSM周期任务调用，统一写入
-4. 跨天处理：有数据才保存昨天的记录，无数据则清除旧key
+4. 跨天处理：`rollover_day_locked()` 成功保存昨日后才切换/加载新日期；保存失败保留昨日RAM/date/dirty，绝不删除昨日key；14天过期数据由 `cleanup_old_daily_stats()` 独立清理
 
 **NVS提交检查**: 每次 `nvs_commit()` 检查返回值，失败时输出警告日志。
 
@@ -930,6 +937,21 @@ uint32_t history_get_recent_stats(daily_stats_t *stats, uint32_t max_days);
 
 bool history_periodic_save(uint32_t min_interval_sec);
 ```
+
+---
+
+### 13. 日志环形缓冲 (log_ring.c/h)
+
+**职责**: 8KB日志环形缓冲、`esp_log_set_vprintf`钩子、一致快照和有界HTML行格式化
+
+- 写入器为任意任务；`log_vprintf_hook()` 使用 `va_copy` 格式化副本，原始 `va_list` 留给串口输出，避免重复消费
+- 单条日志超过255字节时覆盖末尾为`\n`，防止下一条日志粘连
+- `log_ring_snapshot()` 在同一个临界区内将ring线性复制到调用方缓冲区；Web只扫描该快照，不再无锁读取共享ring
+- `log_ring_format_html_line()` 为纯函数，按实际转义后长度做边界检查，始终以换行和NUL结束；最坏`&`转义也不会越界
+- `log_ring_collect_line_starts()` 从快照中提取最近200行起点
+- 网页日志自动刷新使用 AbortController+请求序号，旧响应不得覆盖新内容；HTTP错误不清空现有日志
+
+**主机测试**: `tests/host/` 使用stub头文件编译`log_ring.c`，覆盖负时间戳解析、最坏HTML转义边界、旧420字节缓冲区守卫、行定位。
 
 ---
 
@@ -982,6 +1004,8 @@ Content-Type: application/json
 ```
 
 **action参数**: `start_production` | `normal_flush` | `pure_flush` | `filter_flush` | `standby` | `shutdown` | `reset` | `reboot`
+
+非法状态（如STOP/LEAK下待机、制水中启动换芯）返回 `409 Conflict`；事件队列满返回 `503`。`/api/status` 额外返回 `stateCode`、`mode`（none/normal_flush/pure_flush/filter_flush）、`phase`、`filterElapsed`、`filterRemaining`、`lowPressure`、`tankNeedWater`；换芯时 `state` 为"换芯冲洗"。
 
 ### WiFi配置
 
@@ -1076,9 +1100,11 @@ POST /api/ota/rollback
 
 | 键名 | 类型 | 说明 |
 |------|------|------|
-| `total_water` | u32 | 总用水量（升，含冲洗） |
-| `total_prod` | u32 | 总制水量（升，仅纯水） |
-| `acc_0`~`acc_4` | u32 | 各级滤芯独立累加器（mL，<1L余数） |
+| `total_water` | u32 | 总用水量（升，含冲洗；每个pre输入只进位一次） |
+| `total_prod` | u32 | 总制水量（升，仅纯水；每个post输入只进位一次） |
+| `tpre_ml` | u32 | 前三级总过水量全局余量（mL，total_water的唯一进位源） |
+| `tpost_ml` | u32 | 后两级总制水量全局余量（mL，total_prod的唯一进位源） |
+| `acc_0`~`acc_4` | u32 | 各级滤芯独立累加器（mL，<1L余数；只服务本级used_liters/reset） |
 | `prod_rate` | i32 | 制水速率（L/h ×100） |
 | `f0_used`~`f4_used` | u32 | 各级滤芯已用水量 |
 | `f0_reset`~`f4_reset` | u32 | 各级滤芯重置时间戳 |
@@ -1118,7 +1144,7 @@ WiFi驱动NVS持久化（`CONFIG_ESP_WIFI_NVS_ENABLED=n`）和PHY校准数据存
 - **周期告警**：monitor_task每小时检查可用条目数，低于150条（约4.7KB）时边沿触发WARN告警，恢复滞回50条；NVS写满会导致配置/统计保存静默失败，告警提供提前处置窗口
 - **首页卡片**：首页"系统状态"区显示"NVS剩余"（可用条目百分比+绝对数），>30%绿色、>10%黄色、否则红色
 - **状态API**：`/api/status` 返回 `nvsTotal`（总条目）和 `nvsAvail`（可用条目）字段
-- **NVS整理**（管理页"NVS存储维护"卡片 / `POST /api/nvs/compact`，需认证）：`config_manager_compact_nvs()` 执行全分区擦除重写——先将daily_stats备份到RAM（≤40条），停WiFi，`nvs_flash_erase()`后按序重写全部存活数据（FSM运行统计→系统配置→滤芯数据→恢复daily_stats→历史记录），2秒后自动重启。NVS无在线整理机制，长短寿命键混排导致页无法整体擦除时死条目永久流失，擦除重写是唯一回收手段。整理前后各输出一次用量明细日志供对比。**注意**：擦除到重写完成约1秒，期间断电将丢失全部持久化数据（配置回默认+进入AP配网），UI已明确警告；若擦除前备份/准备失败则中止不动分区
+- **NVS整理**（管理页"NVS存储维护"卡片 / `POST /api/nvs/compact`，需认证）：`config_manager_compact_nvs()` 执行全分区擦除重写——先将daily_stats备份到RAM（超容量/损坏则在擦除前中止），调用`fsm_prepare_for_restart()`结算并进入安全待机，停WiFi，`nvs_flash_erase()`后按序重写全部存活数据（系统配置→滤芯数据→恢复daily_stats→历史记录），全部成功才自动重启。任一重写/恢复失败**不自动重启**，保持安全待机并记录错误。NVS无在线整理机制，长短寿命键混排导致页无法整体擦除时死条目永久流失，擦除重写是唯一回收手段。整理前后各输出一次用量明细日志供对比。**注意**：擦除到重写完成约1秒，期间断电将丢失全部持久化数据（配置回默认+进入AP配网），UI已明确警告；若擦除前备份/准备失败则中止不动分区
 
 #### NVS空间耗尽案例（2026-09-24现场）
 
@@ -1177,7 +1203,7 @@ WiFi驱动NVS持久化（`CONFIG_ESP_WIFI_NVS_ENABLED=n`）和PHY校准数据存
 
 **Web服务器启动失败**: `httpd: Config option max_open_sockets is too large` - ESP-IDF v6.0限制了httpd最大socket数（LWIP_MAX_SOCKETS - httpd内部socket = 可用连接数）。已在代码中设置 `max_open_sockets=3`。
 
-**Web日志显示异常**: 日志页面显示时间戳但内容为空 - 日志缓冲区读取竞态条件导致。已在v1.2.8修复：添加`s_log_head`快照和解析边界检查。
+**Web日志显示异常**: 日志页面显示时间戳但内容为空 - 日志缓冲区读取竞态条件导致。已在v1.2.8修复：添加`s_log_head`快照和解析边界检查。2026-12进一步改为`log_ring_snapshot()`一致快照，并修复`va_list`重复消费、420字节HTML数组最坏转义越界、长日志截断粘连；长期运行至少一个月后的日志停止/混乱应优先检查这三项。
 
 ---
 

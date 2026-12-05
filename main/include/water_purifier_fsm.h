@@ -63,7 +63,8 @@ typedef enum {
     FSM_EVENT_PURE_FLUSH,           // 切换到纯水洗膜
     FSM_EVENT_GO_STANDBY,           // 切换到待机
     FSM_EVENT_SHUTDOWN,             // 停机（进入停止但不记录）
-    FSM_EVENT_FILTER_FLUSH,         // 换芯冲洗（仅普通冲洗，持续1小时）
+    FSM_EVENT_FILTER_FLUSH,         // 换芯冲洗（连续普通冲洗，持续1小时）
+    FSM_EVENT_PREPARE_MAINTENANCE,  // 计划重启/NVS维护：结算并进入安全待机
 } fsm_event_t;
 
 /**
@@ -73,8 +74,38 @@ typedef enum {
     STOP_TYPE_NONE = 0,
     STOP_TYPE_PRODUCTION_TIMEOUT,  // 制水超时
     STOP_TYPE_WATER_LEAK,          // 漏水
+    STOP_TYPE_WATER_SHORTAGE,      // 换芯冲洗中确认缺水（锁存停机）
     STOP_TYPE_TDS_ALARM,           // TDS报警
 } stop_type_t;
+
+/**
+ * @brief 冲洗子阶段枚举（水锤时序状态）
+ * @note  NONE/RUNNING 为稳定阶段；其余为水锤延时过渡阶段
+ */
+typedef enum {
+    FSM_FLUSH_PHASE_NONE = 0,     // 非冲洗阶段
+    FSM_FLUSH_PHASE_VALVE_DELAY,  // 开阀延时中
+    FSM_FLUSH_PHASE_PUMP_DELAY,   // 开泵延时中（预留）
+    FSM_FLUSH_PHASE_RUNNING,      // 正常运行中
+    FSM_FLUSH_PHASE_STOP_PUMP,    // 停泵延时中（冲洗→洗膜过渡）
+    FSM_FLUSH_PHASE_CLOSE_VALVE,  // 关阀延时中（冲洗→洗膜过渡）
+    FSM_FLUSH_PHASE_RETURN_DELAY, // 开回水阀延时中（预留）
+} fsm_flush_phase_t;
+
+/**
+ * @brief FSM 一致性快照（供 Web/MQTT 只读展示，不推进防抖状态）
+ */
+typedef struct {
+    fsm_state_t state;
+    fsm_state_t previous_state;
+    bool filter_flush_mode;             // true=当前为换芯连续冲洗
+    fsm_flush_phase_t phase;
+    uint32_t filter_flush_elapsed_sec;  // 换芯冲洗已运行秒数（泵启动后）
+    uint32_t filter_flush_remaining_sec;// 换芯冲洗剩余秒数
+    bool low_pressure_present;          // true=进水压力正常（开关闭合）
+    bool tank_need_water;               // true=压力桶需要制水
+    bool water_leak;                    // true=漏水信号（防抖后）
+} fsm_snapshot_t;
 
 /**
  * @brief 系统运行数据结构
@@ -198,6 +229,22 @@ bool fsm_is_flushing(void);
 esp_err_t fsm_get_runtime_data(fsm_runtime_data_t *data);
 
 /**
+ * @brief 获取FSM一致性快照（主状态/换芯模式/相位/防抖输入/剩余时间）
+ * @param snap 输出：快照
+ * @return ESP_OK 成功
+ */
+esp_err_t fsm_get_snapshot(fsm_snapshot_t *snap);
+
+/**
+ * @brief 计划重启/维护前准备：结算当前周期、关输出、进入安全待机并同步统计
+ * @param timeout_ms 等待FSM任务完成的最长时间
+ * @return ESP_OK 已安全待机且统计已同步；其他=拒绝/超时
+ * @note 成功后设备保持安全待机并锁存自动制水，直到用户手动启动制水或复位。
+ *       调用方随后必须保存成功才可重启；保存失败不得重启。
+ */
+esp_err_t fsm_prepare_for_restart(uint32_t timeout_ms);
+
+/**
  * @brief 重置运行统计数据
  * @return ESP_OK 成功
  */
@@ -215,14 +262,6 @@ esp_err_t fsm_force_save_runtime(void);
  * @return ESP_OK 成功
  */
 esp_err_t fsm_clear_stop(void);
-
-/**
- * @brief 获取停止历史记录
- * @param records 输出：停止记录数组
- * @param max_count 数组最大长度
- * @return 实际记录数
- */
-uint32_t fsm_get_stop_history(stop_record_t *records, uint32_t max_count);
 
 // ==================== 配置接口 ====================
 

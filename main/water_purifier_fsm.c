@@ -60,16 +60,8 @@ static portMUX_TYPE fsm_spinlock = portMUX_INITIALIZER_UNLOCKED;
 // 短制水判断阈值
 #define SHORT_PRODUCTION_THRESHOLD_SEC    180
 
-// 冲洗阶段（用于水锤延时控制）
-typedef enum {
-    FLUSH_PHASE_NONE = 0,     // 非冲洗阶段
-    FLUSH_PHASE_VALVE_DELAY,  // 开阀延时中
-    FLUSH_PHASE_PUMP_DELAY,   // 开泵延时中
-    FLUSH_PHASE_RUNNING,      // 正常运行中
-    FLUSH_PHASE_STOP_PUMP,    // 停泵延时中（冲洗→洗膜过渡）
-    FLUSH_PHASE_CLOSE_VALVE,  // 关阀延时中（冲洗→洗膜过渡）
-    FLUSH_PHASE_RETURN_DELAY, // 开回水阀延时中
-} flush_phase_t;
+// 冲洗阶段（使用头文件公开枚举，便于状态快照展示）
+typedef fsm_flush_phase_t flush_phase_t;
 
 // ==================== 私有变量 ====================
 
@@ -98,16 +90,13 @@ static struct {
     uint16_t runtime_save_interval_min;
     bool runtime_dirty;               // 运行数据脏标志
 
-    // 停止历史
-    stop_record_t stop_history[16];
-    uint32_t stop_history_index;
 
     // 时间跟踪（state_enter_time已移除，节省内存）
     uint64_t production_start_time;   // 制水开始时间（微秒）
     uint64_t flush_start_time;        // 冲洗开始时间（微秒）
     uint64_t phase_start_time;        // 当前阶段开始时间（微秒）
     flush_phase_t current_phase;      // 当前冲洗阶段
-    bool state_init_done;             // 当前状态是否已初始化（避免用FLUSH_PHASE_RUNNING当标记）
+    bool state_init_done;             // 当前状态是否已初始化（避免用FSM_FLUSH_PHASE_RUNNING当标记）
     bool short_production;            // 上一次制水时间是否很短
 
     // 漏水检测确认时间（防止凝露误报）
@@ -124,10 +113,16 @@ static struct {
     // 手动待机标志（阻止check_inputs自动进入制水）
     bool standby_manual;
 
-    // 换芯冲洗模式
-    bool filter_flush_mode;          // 换芯冲洗模式（仅普通冲洗，不切纯水）
-    uint64_t filter_flush_start;     // 换芯冲洗总开始时间（微秒）
-    uint32_t filter_flush_duration_sec; // 换芯冲洗总时长（秒）
+    // 换芯冲洗模式（连续冲洗，不切纯水；使用flush_start_time作为唯一活动计时器）
+    bool filter_flush_mode;
+    uint32_t filter_flush_duration_sec;
+    uint32_t filter_flush_elapsed_sec;    // 换芯冲洗已运行（泵启动后，供快照展示）
+    uint32_t filter_flush_remaining_sec;  // 换芯冲洗剩余
+
+    // 最近一次防抖输入快照（FSM是唯一采样推进者，Web/MQTT只读快照）
+    bool low_pressure_stable;        // true=进水压力正常
+    bool tank_pressure_stable;       // true=压力桶需要制水
+    bool water_leak_stable;          // true=漏水信号（防抖后）
 
     // 任务相关
     QueueHandle_t event_queue;
@@ -135,6 +130,12 @@ static struct {
 
     // runtime_data访问互斥锁（保护uint64_t字段的原子读取）
     SemaphoreHandle_t runtime_data_mutex;
+
+    // 计划重启/维护协调：一次只有一个调用者，FSM任务完成后释放sync
+    SemaphoreHandle_t maintenance_mutex;
+    SemaphoreHandle_t maintenance_sync;
+    bool maintenance_hold;          // true=安全待机锁存，禁止自动制水
+    volatile esp_err_t maintenance_result;
 
     // 状态转换日志用的冲洗时间（解决flush_start_time被清零/重置的问题）
     uint32_t pending_flush_duration_sec;
@@ -147,7 +148,7 @@ static void transition_to(fsm_state_t new_state);
 static uint64_t get_elapsed_sec(uint64_t start_time);
 static uint64_t get_elapsed_ms(uint64_t start_time);
 static uint64_t accumulate_production_water(bool clear_timer, bool update_daily, uint64_t *out_duration_sec);
-static uint64_t accumulate_flush_water(bool clear_timer, bool update_daily);
+static uint64_t settle_flush_operation(bool update_daily, bool pump_was_running);
 
 // ==================== LED控制 ====================
 
@@ -269,7 +270,7 @@ static void stop_all_outputs(void)
     gpio_driver_set_return_valve(false);
     gpio_driver_set_boost_pump(false);
     // 重置相位标志，防止紧急情况恢复后状态机异常执行
-    fsm_ctx.current_phase = FLUSH_PHASE_NONE;
+    fsm_ctx.current_phase = FSM_FLUSH_PHASE_NONE;
     ESP_LOGD(TAG, "所有输出已关闭，相位已重置");
 }
 
@@ -286,7 +287,7 @@ static void start_production_with_delay(void)
     gpio_driver_set_return_valve(false);
     gpio_driver_set_boost_pump(false);  // 先不开泵
 
-    fsm_ctx.current_phase = FLUSH_PHASE_VALVE_DELAY;
+    fsm_ctx.current_phase = FSM_FLUSH_PHASE_VALVE_DELAY;
     fsm_ctx.phase_start_time = esp_timer_get_time();
 
     fsm_ctx.runtime_data.total_production_cycles++;
@@ -302,13 +303,13 @@ static void transition_to_pure_flush(void)
              fsm_ctx.water_hammer_valve_close_delay_ms);
 
     // 冲洗时长和 pending_flush_duration_sec 已在 execute_normal_flush 中正确设置
-    // 此处不再重复计算（accumulate_flush_water(true) 已清零 flush_start_time）
+    // 冲洗时长和 pending_flush_duration_sec 已由 settle_flush_operation 设置
 
     gpio_driver_set_boost_pump(false);   // 先停泵
 
     // 先切换状态（transition_to会输出日志使用pending_flush_duration_sec）
     transition_to(FSM_STATE_PURE_FLUSH);
-    fsm_ctx.current_phase = FLUSH_PHASE_STOP_PUMP;
+    fsm_ctx.current_phase = FSM_FLUSH_PHASE_STOP_PUMP;
     fsm_ctx.phase_start_time = esp_timer_get_time();
     // 纯水洗膜阶段重新计时（在transition_to之后，不影响日志输出）
     fsm_ctx.flush_start_time = esp_timer_get_time();
@@ -346,34 +347,27 @@ static const char* const event_names[] = {
     [FSM_EVENT_GO_STANDBY] = "待机",
     [FSM_EVENT_SHUTDOWN] = "停机",
     [FSM_EVENT_FILTER_FLUSH] = "换芯冲洗",
+    [FSM_EVENT_PREPARE_MAINTENANCE] = "维护准备",
 };
 
 // ==================== 私有函数 ====================
 
 static void record_stop(stop_type_t type, const char *description)
 {
-    /* 使用mutex保护stop_history数组的访问（与fsm_get_stop_history共享） */
     if (fsm_ctx.runtime_data_mutex && xSemaphoreTake(fsm_ctx.runtime_data_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
         fsm_ctx.runtime_data.last_stop_type = type;
         fsm_ctx.runtime_data.last_stop_time = esp_timer_get_time();
-
-        /* 循环缓冲区存储：索引持续递增，存储位置用modulo计算 */
-        uint32_t idx = fsm_ctx.stop_history_index % 16;
-        fsm_ctx.stop_history[idx].type = type;
-        fsm_ctx.stop_history[idx].timestamp = esp_timer_get_time();
-        /* 安全拷贝：强制null终止，防止strncpy不终止 */
-        size_t desc_len = strlen(description);
-        size_t copy_len = (desc_len < 63) ? desc_len : 63;
-        memcpy(fsm_ctx.stop_history[idx].description, description, copy_len);
-        fsm_ctx.stop_history[idx].description[copy_len] = '\0';
-        fsm_ctx.stop_history_index++;
-
         fsm_ctx.runtime_dirty = true;  // 在mutex内设置脏标志
         xSemaphoreGive(fsm_ctx.runtime_data_mutex);
     } else {
-        /* mutex获取失败，丢弃本次记录以保证数据一致性
-         * 在单核ESP32-C3上mutex失败概率极低，偶尔丢失一条停止记录可接受 */
         ESP_LOGW(TAG, "record_stop: mutex获取失败，丢弃记录: %s", description);
+    }
+
+    // 业务历史统一由history_logger持久化（只标脏，等周期保存），不再维护第二套RAM环
+    if (type == STOP_TYPE_WATER_LEAK) {
+        history_log_leak_alarm();
+    } else {
+        history_log_stop((uint8_t)type, description);
     }
 
     ESP_LOGE(TAG, "停止记录: %s", description);
@@ -399,9 +393,9 @@ static void transition_to(fsm_state_t new_state)
 
     /* 水锤相位保护：仅当相位为NONE或RUNNING时才重置，
      * 保留水锤过渡阶段（VALVE_DELAY/PUMP_DELAY/STOP_PUMP/CLOSE_VALVE/RETURN_DELAY） */
-    if (fsm_ctx.current_phase == FLUSH_PHASE_NONE ||
-        fsm_ctx.current_phase == FLUSH_PHASE_RUNNING) {
-        fsm_ctx.current_phase = FLUSH_PHASE_NONE;
+    if (fsm_ctx.current_phase == FSM_FLUSH_PHASE_NONE ||
+        fsm_ctx.current_phase == FSM_FLUSH_PHASE_RUNNING) {
+        fsm_ctx.current_phase = FSM_FLUSH_PHASE_NONE;
     }
     fsm_ctx.state_init_done = false;
 
@@ -418,53 +412,25 @@ static void transition_to(fsm_state_t new_state)
     }
     taskEXIT_CRITICAL(&fsm_spinlock);
 
-    /* 冲洗状态退出时：如果冲洗计时器仍运行（中断退出），计算实际时长和水量
-     * 正常完成时 flush_start_time 已被 execute_* 清零，不会进入此分支
-     * 覆盖所有中断路径：用水中断→待机、漏水→报警、缺水→保护
-     * 注意：必须先于 accumulate_flush_water 执行，否则计时器被清后无法计算 */
-    /* 中断路径：计算冲洗时长和水统计 */
-    if ((old_state == FSM_STATE_PURE_FLUSH || old_state == FSM_STATE_NORMAL_FLUSH)
-        && (fsm_ctx.flush_start_time > 0 || (fsm_ctx.filter_flush_mode && fsm_ctx.filter_flush_start > 0))) {
-
-        uint64_t flush_sec = 0;
-
-        // 换芯冲洗使用总计时器
-        if (fsm_ctx.filter_flush_mode && fsm_ctx.filter_flush_start > 0) {
-            flush_sec = get_elapsed_sec(fsm_ctx.filter_flush_start);
-            fsm_ctx.filter_flush_start = 0;
-            fsm_ctx.filter_flush_mode = false;
-        }
-        // 常规冲洗/纯水洗膜使用单循环计时器
-        else if (fsm_ctx.flush_start_time > 0) {
-            flush_sec = get_elapsed_sec(fsm_ctx.flush_start_time);
-            fsm_ctx.flush_start_time = 0;
-        }
-
-        fsm_ctx.pending_flush_duration_sec = (uint32_t)flush_sec;
-
-        /* 中断路径的水量统计（仅常规冲洗有水量，纯水洗膜泵已关闭无水） */
-        if (old_state == FSM_STATE_NORMAL_FLUSH && flush_sec > 0 &&
-            (new_state == FSM_STATE_LEAK_ALARM || new_state == FSM_STATE_STOP ||
-             new_state == FSM_STATE_WATER_SHORTAGE || new_state == FSM_STATE_STANDBY)) {
-            float pump_rate = filter_mgr_get_pump_flow_lph();
-            float pre_liters = (float)flush_sec * pump_rate / 3600.0f;
-            if (pre_liters > 0.1f) {
-                filter_mgr_update_water_usage_dual(pre_liters, 0.0f);
-            }
-            fsm_ctx.runtime_data.total_flush_time_sec += flush_sec;
-            fsm_ctx.runtime_data.last_flush_time = esp_timer_get_time();
-            fsm_ctx.runtime_dirty = true;
+    /* 冲洗状态退出兜底：调用方通常已在转换前显式结算，此处只在计时器仍活动时
+     * 补做一次结算（如漏水/缺水紧急路径）。settle_flush_operation会清除计时器和
+     * 换芯模式，重复调用是安全的。故障退出的每日冲洗次数不计入。 */
+    if (old_state == FSM_STATE_NORMAL_FLUSH || old_state == FSM_STATE_PURE_FLUSH) {
+        if (fsm_ctx.flush_start_time > 0 || fsm_ctx.filter_flush_mode) {
+            uint64_t flush_sec = settle_flush_operation(false, old_state == FSM_STATE_NORMAL_FLUSH);
+            ESP_LOGD(TAG, "%s退出结算: %llu秒",
+                     old_state == FSM_STATE_NORMAL_FLUSH ? "常规冲洗" : "纯水洗膜",
+                     flush_sec);
         }
     }
 
     /* 重置LED闪烁静态变量，避免跨状态残留 */
     led_reset_blink_state();
 
-    /* 进入报警/停止/缺水状态时，先累计未统计的水量再清除计时器 */
+    /* 进入报警/停止/缺水状态时，先结算未统计的制水时间/水量/每日统计再清除计时器 */
     if (new_state == FSM_STATE_LEAK_ALARM || new_state == FSM_STATE_STOP ||
         new_state == FSM_STATE_WATER_SHORTAGE) {
-        accumulate_production_water(true, false, NULL);
-        accumulate_flush_water(true, false);
+        accumulate_production_water(true, true, NULL);
     }
 
     /* 常规冲洗 -> 纯水洗膜：包含冲洗时长 */
@@ -518,19 +484,26 @@ static void transition_to(fsm_state_t new_state)
 
             if (pre_liters > 0.1f || post_liters > 0.1f) {
                 filter_mgr_update_water_usage_dual(pre_liters, post_liters);
-                history_update_daily_production((uint32_t)prod_sec);
                 // 统计信息合并到状态转换日志中，包含制水时长
                 ESP_LOGI(TAG, "状态转换: 制水(%lu秒, RO %.1f升, 过水 %.1f升) -> 水满",
                          (uint32_t)prod_sec, post_liters, pre_liters);
             } else {
                 ESP_LOGI(TAG, "状态转换: 制水(%lu秒) -> 水满", (uint32_t)prod_sec);
             }
+            if (prod_sec > 0) {
+                history_update_daily_production((uint32_t)prod_sec);
+            }
 
             // 短制水判断（标记供execute_tank_full使用）
             fsm_ctx.short_production = (prod_sec < fsm_ctx.short_prod_threshold_sec);
             fsm_ctx.runtime_dirty = true;
             fsm_ctx.production_start_time = 0;  // 统计完成后清除
-            return;  // 已输出日志，跳过通用状态转换日志
+
+            // 该路径自行输出日志，但仍需通知观察者（MQTT等）
+            if (fsm_ctx.state_callback) {
+                fsm_ctx.state_callback(old_state, new_state);
+            }
+            return;  // 跳过通用状态转换日志
         }
     }
 
@@ -577,12 +550,16 @@ static uint64_t accumulate_production_water(bool clear_timer, bool update_daily,
 
     if (pre_liters > 0.1f || post_liters > 0.1f) {
         filter_mgr_update_water_usage_dual(pre_liters, post_liters);
-        if (update_daily) {
-            history_update_daily_production((uint32_t)duration);
-        }
+    }
+    if (update_daily && duration > 0) {
+        history_update_daily_production((uint32_t)duration);
     }
 
     if (clear_timer) {
+        // 统一在此累计制水总时长，所有退出路径只调用一次即可，避免故障路径漏计
+        if (duration > 0) {
+            fsm_ctx.runtime_data.total_production_time_sec += duration;
+        }
         fsm_ctx.production_start_time = 0;
         fsm_ctx.runtime_dirty = true;
     }
@@ -592,50 +569,44 @@ static uint64_t accumulate_production_water(bool clear_timer, bool update_daily,
 }
 
 /**
- * @brief 统计当前冲洗周期的水量并累加到滤芯寿命
- * @param clear_timer true=清除计时器并更新冲洗时间统计
- * @param update_daily true=同时递增每日冲洗计数
+ * @brief 结算当前活动冲洗（普通/纯水/换芯）并清除活动计时器
+ * @param update_daily true=递增每日冲洗次数（仅泵实际运行过才计）
+ * @param pump_was_running true=该段冲洗中增压泵运行（产生前三级过水量）
  * @return 冲洗时长（秒），0表示未在计时
+ * @note 仅在FSM任务上下文调用，且不得持有spinlock/runtime mutex。
+ *       调用后flush_start_time=0，换芯模式标志清除；重复调用不会重复结算。
  */
-static uint64_t accumulate_flush_water(bool clear_timer, bool update_daily)
+static uint64_t settle_flush_operation(bool update_daily, bool pump_was_running)
 {
     uint64_t flush_sec = 0;
 
-    // 换芯冲洗和普通冲洗互斥
-    if (fsm_ctx.filter_flush_start > 0 && fsm_ctx.filter_flush_mode) {
-        flush_sec = get_elapsed_sec(fsm_ctx.filter_flush_start);
-        float pump_rate = filter_mgr_get_pump_flow_lph();
-        float pre_liters = (float)flush_sec * pump_rate / 3600.0f;
-        if (pre_liters > 0.1f) {
-            filter_mgr_update_water_usage_dual(pre_liters, 0.0f);
-        }
-        if (clear_timer) {
-            fsm_ctx.runtime_data.total_flush_time_sec += flush_sec;
-            fsm_ctx.runtime_data.last_flush_time = esp_timer_get_time();
-            fsm_ctx.filter_flush_start = 0;
-        }
-    } else if (fsm_ctx.flush_start_time > 0) {
+    if (fsm_ctx.flush_start_time > 0) {
         flush_sec = get_elapsed_sec(fsm_ctx.flush_start_time);
-        float pump_rate = filter_mgr_get_pump_flow_lph();
-        float pre_liters = (float)flush_sec * pump_rate / 3600.0f;
-        if (pre_liters > 0.1f) {
-            filter_mgr_update_water_usage_dual(pre_liters, 0.0f);
+
+        if (pump_was_running && flush_sec > 0) {
+            float pre_liters = (float)flush_sec * filter_mgr_get_pump_flow_lph() / 3600.0f;
+            if (pre_liters > 0.1f) {
+                filter_mgr_update_water_usage_dual(pre_liters, 0.0f);
+            }
         }
-        if (clear_timer) {
+
+        if (flush_sec > 0) {
             fsm_ctx.runtime_data.total_flush_time_sec += flush_sec;
             fsm_ctx.runtime_data.last_flush_time = esp_timer_get_time();
-            fsm_ctx.flush_start_time = 0;
+            fsm_ctx.runtime_dirty = true;
         }
-    } else {
-        return 0;
+        fsm_ctx.flush_start_time = 0;
     }
 
-    if (clear_timer) {
-        if (update_daily) {
-            history_increment_daily_flush();
-        }
+    /* 每日冲洗次数：活动冲洗段实际运行过才计入（纯水洗膜也计） */
+    if (update_daily && flush_sec > 0) {
+        history_increment_daily_flush();
     }
 
+    fsm_ctx.pending_flush_duration_sec = (uint32_t)flush_sec;
+    fsm_ctx.filter_flush_mode = false;  // 换芯模式随活动段一起结束
+    fsm_ctx.filter_flush_elapsed_sec = 0;
+    fsm_ctx.filter_flush_remaining_sec = 0;
     return flush_sec;
 }
 
@@ -653,7 +624,6 @@ static void execute_standby(void)
         uint64_t prod_dur = 0;
         accumulate_production_water(true, true, &prod_dur);
         if (prod_dur > 0) {
-            fsm_ctx.runtime_data.total_production_time_sec += prod_dur;
             ESP_LOGD(TAG, "待机时补充统计制水: %llu秒", prod_dur);
         }
     }
@@ -661,19 +631,19 @@ static void execute_standby(void)
 
 static void execute_production(void)
 {
-    if (fsm_ctx.current_phase == FLUSH_PHASE_NONE) {
+    if (fsm_ctx.current_phase == FSM_FLUSH_PHASE_NONE) {
         fsm_ctx.short_production = false;  // 重置标志，等待制水完成后判断
         start_production_with_delay();
     }
 
     // 水锤延时：开进水阀后延时再开泵（废水阀关闭）
-    if (fsm_ctx.current_phase == FLUSH_PHASE_VALVE_DELAY) {
+    if (fsm_ctx.current_phase == FSM_FLUSH_PHASE_VALVE_DELAY) {
         uint64_t elapsed_ms = get_elapsed_ms(fsm_ctx.phase_start_time);
         if (elapsed_ms >= fsm_ctx.water_hammer_valve_open_delay_ms) {
             ESP_LOGD(TAG, "开增压泵（水锤延时完成）");
             gpio_driver_set_boost_pump(true);
             fsm_ctx.production_start_time = esp_timer_get_time();  // 泵实际开启时开始计时
-            fsm_ctx.current_phase = FLUSH_PHASE_RUNNING;
+            fsm_ctx.current_phase = FSM_FLUSH_PHASE_RUNNING;
         }
         return;
     }
@@ -692,16 +662,14 @@ static void execute_production(void)
 
 static void execute_tank_full(void)
 {
-    if (fsm_ctx.current_phase == FLUSH_PHASE_NONE) {
+    if (fsm_ctx.current_phase == FSM_FLUSH_PHASE_NONE) {
         // 记录制水时间统计（水满时刻的制水时长）
         // 注意：transition_to已处理PRODUCTION→TANK_FULL的水量统计，
         // 这里检查production_start_time是否已清零，避免重复统计
         if (fsm_ctx.production_start_time > 0) {
             uint64_t prod_dur = 0;
-            accumulate_production_water(true, false, &prod_dur);
-            if (prod_dur > 0) {
-                fsm_ctx.runtime_data.total_production_time_sec += prod_dur;
-            }
+            accumulate_production_water(true, true, &prod_dur);
+            (void)prod_dur;
         }
 
         // 短制水判断（transition_to已设置，这里补充prod_sec=0的情况）
@@ -720,93 +688,85 @@ static void execute_tank_full(void)
 
 static void execute_normal_flush(void)
 {
-    if (fsm_ctx.current_phase == FLUSH_PHASE_NONE) {
+    if (fsm_ctx.current_phase == FSM_FLUSH_PHASE_NONE) {
         // 水锤控制：先开进水阀，延时后再开废水阀+增压泵
-        ESP_LOGD(TAG, "常规冲洗：开进水阀，延时%lu ms后开废水阀+增压泵",
+        ESP_LOGD(TAG, "%s：开进水阀，延时%lu ms后开废水阀+增压泵",
+                 fsm_ctx.filter_flush_mode ? "换芯冲洗" : "常规冲洗",
                  fsm_ctx.water_hammer_valve_open_delay_ms);
         gpio_driver_set_inlet_valve(true);
         gpio_driver_set_waste_valve(false);
         gpio_driver_set_boost_pump(false);
-        fsm_ctx.current_phase = FLUSH_PHASE_VALVE_DELAY;
+        gpio_driver_set_return_valve(false);
+        fsm_ctx.current_phase = FSM_FLUSH_PHASE_VALVE_DELAY;
         fsm_ctx.phase_start_time = esp_timer_get_time();
-        // 换芯冲洗模式不计入冲洗次数统计
-        if (!fsm_ctx.filter_flush_mode) {
-            fsm_ctx.runtime_data.total_flush_cycles++;
+        if (fsm_ctx.filter_flush_mode) {
+            fsm_ctx.filter_flush_elapsed_sec = 0;
+            fsm_ctx.filter_flush_remaining_sec = fsm_ctx.filter_flush_duration_sec;
+        } else {
+            fsm_ctx.runtime_data.total_flush_cycles++;  // 换芯冲洗不计入冲洗周期数
         }
     }
 
-    // 阶段1：开阀延时
-    if (fsm_ctx.current_phase == FLUSH_PHASE_VALVE_DELAY) {
+    // 阶段1：开阀延时（每次冲洗只执行一次）
+    if (fsm_ctx.current_phase == FSM_FLUSH_PHASE_VALVE_DELAY) {
         uint64_t elapsed_ms = get_elapsed_ms(fsm_ctx.phase_start_time);
         if (elapsed_ms >= fsm_ctx.water_hammer_valve_open_delay_ms) {
             ESP_LOGD(TAG, "开废水阀+增压泵（水锤延时完成）");
             gpio_driver_set_waste_valve(true);
             gpio_driver_set_boost_pump(true);
-            fsm_ctx.flush_start_time = esp_timer_get_time();
-            fsm_ctx.current_phase = FLUSH_PHASE_RUNNING;
+            fsm_ctx.flush_start_time = esp_timer_get_time();  // 泵启动时刻作为唯一活动计时起点
+            fsm_ctx.current_phase = FSM_FLUSH_PHASE_RUNNING;
+            if (fsm_ctx.filter_flush_mode) {
+                ESP_LOGI(TAG, "换芯冲洗开始，连续运行%lu秒",
+                         (unsigned long)fsm_ctx.filter_flush_duration_sec);
+            }
         }
         return;
     }
 
-    // 阶段2：正常运行，检查冲洗时间
-    if (fsm_ctx.current_phase == FLUSH_PHASE_RUNNING) {
-        uint64_t elapsed = get_elapsed_sec(fsm_ctx.flush_start_time);
-        uint32_t flush_dur = fsm_ctx.short_production ? 10 : fsm_ctx.normal_flush_duration_sec;
+    // 阶段2：正常运行
+    if (fsm_ctx.current_phase != FSM_FLUSH_PHASE_RUNNING) return;
+    if (fsm_ctx.flush_start_time == 0) return;  // 防御：无计时器不结算
 
-        if (elapsed >= flush_dur) {
-            // 换芯冲洗模式：不切换到纯水洗膜，持续普通冲洗直到满1小时
-            if (fsm_ctx.filter_flush_mode) {
-                uint64_t total_elapsed = get_elapsed_sec(fsm_ctx.filter_flush_start);
-                if (total_elapsed >= fsm_ctx.filter_flush_duration_sec) {
-                    ESP_LOGI(TAG, "换芯冲洗完成，总时长: %lu秒", (uint32_t)total_elapsed);
+    uint64_t elapsed = get_elapsed_sec(fsm_ctx.flush_start_time);
 
-                    // 换芯冲洗水量统计
-                    uint64_t flush_dur_sec = accumulate_flush_water(true, true);
-                    if (flush_dur_sec > 0) {
-                        float pump_rate = filter_mgr_get_pump_flow_lph();
-                        float pre_liters = (float)flush_dur_sec * pump_rate / 3600.0f;
-                        ESP_LOGI(TAG, "换芯冲洗总过水: %.1f 升（前三级）", pre_liters);
-                    }
-                    fsm_ctx.runtime_dirty = true;
+    // 换芯模式：连续运行至总时长，期间不关闭泵阀、不重置相位
+    if (fsm_ctx.filter_flush_mode) {
+        fsm_ctx.filter_flush_elapsed_sec = (uint32_t)elapsed;
+        fsm_ctx.filter_flush_remaining_sec =
+            (elapsed < fsm_ctx.filter_flush_duration_sec) ?
+            (fsm_ctx.filter_flush_duration_sec - (uint32_t)elapsed) : 0;
 
-                    fsm_ctx.filter_flush_mode = false;
-                    stop_all_outputs();
-                    transition_to(FSM_STATE_STANDBY);
-                    return;
-                }
-                ESP_LOGI(TAG, "换芯冲洗: 已运行%lu秒，继续下一轮冲洗", (uint32_t)total_elapsed);
-                // 重置阶段，继续下一轮普通冲洗
-                stop_all_outputs();
-                fsm_ctx.current_phase = FLUSH_PHASE_NONE;
-                return;
-            }
-
-            ESP_LOGD(TAG, "常规冲洗完成，进入纯水洗膜过渡");
-
-            // 常规冲洗水量统计
-            uint64_t flush_dur_sec = accumulate_flush_water(true, false);
-            if (flush_dur_sec > 0) {
-                float pump_rate = filter_mgr_get_pump_flow_lph();
-                float pre_liters = (float)flush_dur_sec * pump_rate / 3600.0f;
-                ESP_LOGD(TAG, "本次冲洗: 前三级过水 %.1f 升", pre_liters);
-            }
-            fsm_ctx.runtime_dirty = true;
-            // 注意：此处不调用 history_increment_daily_flush()
-            // 完整冲洗周期（常规+纯水）的每日计数由 execute_pure_flush 完成时统一递增，
-            // 避免一次完整冲洗被计为两次
-
-            // accumulate_flush_water(true) 已将 flush_start_time 清零，
-            // 必须在此处保存常规冲洗时长，供 transition_to 日志使用
-            fsm_ctx.pending_flush_duration_sec = (uint32_t)flush_dur_sec;
-
-            transition_to_pure_flush();
+        if (elapsed < fsm_ctx.filter_flush_duration_sec) {
+            return;
         }
+
+        uint64_t total_sec = settle_flush_operation(true, true);
+        float pre_liters = (float)total_sec * filter_mgr_get_pump_flow_lph() / 3600.0f;
+        ESP_LOGI(TAG, "换芯冲洗完成，总时长: %lu秒, 前三级过水: %.1f升",
+                 (unsigned long)total_sec, pre_liters);
+        stop_all_outputs();
+        transition_to(FSM_STATE_STANDBY);
+        return;
     }
+
+    uint32_t flush_dur = fsm_ctx.short_production ? 10 : fsm_ctx.normal_flush_duration_sec;
+    if (elapsed < flush_dur) return;
+
+    ESP_LOGD(TAG, "常规冲洗完成，进入纯水洗膜过渡");
+    uint64_t flush_dur_sec = settle_flush_operation(false, true);
+    if (flush_dur_sec > 0) {
+        float pre_liters = (float)flush_dur_sec * filter_mgr_get_pump_flow_lph() / 3600.0f;
+        ESP_LOGD(TAG, "本次冲洗: 前三级过水 %.1f 升", pre_liters);
+    }
+    // 每日冲洗计数由纯水洗膜完成时统一递增，避免一次完整冲洗计为两次。
+    // settle已写入pending_flush_duration_sec，供状态转换日志使用。
+    transition_to_pure_flush();
 }
 
 static void execute_pure_flush(void)
 {
-    if (fsm_ctx.current_phase == FLUSH_PHASE_NONE) {
+    if (fsm_ctx.current_phase == FSM_FLUSH_PHASE_NONE) {
         // 区分两种情况：从常规冲洗过渡过来 vs 网页直接进入
         bool came_from_normal_flush = (fsm_ctx.previous_state == FSM_STATE_NORMAL_FLUSH);
 
@@ -814,24 +774,24 @@ static void execute_pure_flush(void)
             // transition_to_pure_flush() 应已设置phase，这里是异常兜底
             ESP_LOGW(TAG, "纯水洗膜：阶段未设置，安全检查");
             gpio_driver_set_boost_pump(false);
-            fsm_ctx.current_phase = FLUSH_PHASE_STOP_PUMP;
+            fsm_ctx.current_phase = FSM_FLUSH_PHASE_STOP_PUMP;
         } else {
             // 网页直接进入纯水洗膜，需要独立计数
             ESP_LOGI(TAG, "纯水洗膜：网页直接进入，独立计数");
             fsm_ctx.runtime_data.total_flush_cycles++;
             fsm_ctx.short_production = false;  // 非短制水场景
-            fsm_ctx.current_phase = FLUSH_PHASE_STOP_PUMP;
+            fsm_ctx.current_phase = FSM_FLUSH_PHASE_STOP_PUMP;
             gpio_driver_set_boost_pump(false);
         }
         fsm_ctx.phase_start_time = esp_timer_get_time();
     }
 
     // 阶段1：停泵延时
-    if (fsm_ctx.current_phase == FLUSH_PHASE_STOP_PUMP) {
+    if (fsm_ctx.current_phase == FSM_FLUSH_PHASE_STOP_PUMP) {
         uint64_t elapsed_ms = get_elapsed_ms(fsm_ctx.phase_start_time);
         if (elapsed_ms >= fsm_ctx.water_hammer_pump_stop_delay_ms) {
             gpio_driver_set_inlet_valve(false);
-            fsm_ctx.current_phase = FLUSH_PHASE_CLOSE_VALVE;
+            fsm_ctx.current_phase = FSM_FLUSH_PHASE_CLOSE_VALVE;
             fsm_ctx.phase_start_time = esp_timer_get_time();
             ESP_LOGD(TAG, "关进水阀，延时%lu ms后开回水阀",
                      fsm_ctx.water_hammer_valve_close_delay_ms);
@@ -840,40 +800,28 @@ static void execute_pure_flush(void)
     }
 
     // 阶段2：关阀延时
-    if (fsm_ctx.current_phase == FLUSH_PHASE_CLOSE_VALVE) {
+    if (fsm_ctx.current_phase == FSM_FLUSH_PHASE_CLOSE_VALVE) {
         uint64_t elapsed_ms = get_elapsed_ms(fsm_ctx.phase_start_time);
         if (elapsed_ms >= fsm_ctx.water_hammer_valve_close_delay_ms) {
             gpio_driver_set_return_valve(true);
             gpio_driver_set_waste_valve(true);
             fsm_ctx.flush_start_time = esp_timer_get_time();
-            fsm_ctx.current_phase = FLUSH_PHASE_RUNNING;
+            fsm_ctx.current_phase = FSM_FLUSH_PHASE_RUNNING;
             ESP_LOGD(TAG, "纯水洗膜开始（开回水阀+废水阀）");
         }
         return;
     }
 
     // 阶段3：正常纯水洗膜，检查时间
-    if (fsm_ctx.current_phase == FLUSH_PHASE_RUNNING) {
+    if (fsm_ctx.current_phase == FSM_FLUSH_PHASE_RUNNING) {
         uint64_t elapsed = get_elapsed_sec(fsm_ctx.flush_start_time);
         uint32_t flush_dur = fsm_ctx.short_production ? 5 : fsm_ctx.pure_flush_duration_sec;
 
         if (elapsed >= flush_dur) {
             ESP_LOGD(TAG, "纯水洗膜完成");
+            uint64_t pure_flush_sec = settle_flush_operation(true, false);  // 纯水无过水量，计时长+每日次数
+            ESP_LOGD(TAG, "纯水洗膜时长: %llu秒", pure_flush_sec);
             stop_all_outputs();
-
-            // 更新冲洗时间统计（换芯冲洗不计入，保持数据一致性）
-            if (!fsm_ctx.filter_flush_mode) {
-                uint64_t pure_flush_sec = get_elapsed_sec(fsm_ctx.flush_start_time);
-                fsm_ctx.runtime_data.total_flush_time_sec += pure_flush_sec;
-                fsm_ctx.runtime_data.last_flush_time = esp_timer_get_time();
-                history_increment_daily_flush();
-                fsm_ctx.runtime_dirty = true;
-                // 保存纯水洗膜时间供transition_to日志使用
-                fsm_ctx.pending_flush_duration_sec = (uint32_t)pure_flush_sec;
-            } else {
-                fsm_ctx.pending_flush_duration_sec = 0;
-            }
-            fsm_ctx.flush_start_time = 0;
 
             // 如果事件处理已改变状态，尊重事件处理的结果
             if (fsm_ctx.current_state != FSM_STATE_PURE_FLUSH) return;
@@ -1013,6 +961,11 @@ static void check_inputs(void)
     bool water_leak = gpio_driver_read_water_leak();
     bool leak_confirmed = check_leak_confirmed(water_leak);
 
+    /* FSM是GPIO防抖状态的唯一采样推进者，保存本周期快照供Web/MQTT只读 */
+    fsm_ctx.low_pressure_stable = low_pressure;
+    fsm_ctx.tank_pressure_stable = tank_pressure;
+    fsm_ctx.water_leak_stable = water_leak;
+
     /* 压力开关确认值按当前状态门控计算（辅助函数仅在所属状态内调用，
      * 配合 transition_to() 的入口复位，保证确认计时不会跨状态残留） */
     bool tank_full_confirmed = false;
@@ -1030,14 +983,17 @@ static void check_inputs(void)
                 return;
             }
             // 传感器条件变化时清除手动待机标志（缺水恢复或桶缺水确认后清除，允许自动恢复制水）
-            if (fsm_ctx.standby_manual && (!low_pressure || need_water_confirmed)) {
+            // 维护锁存（计划重启保存失败后的安全待机）不自动解除，必须用户手动操作或复位
+            if (!fsm_ctx.maintenance_hold && fsm_ctx.standby_manual &&
+                (!low_pressure || need_water_confirmed)) {
                 fsm_ctx.standby_manual = false;
             }
             if (!low_pressure) {
                 transition_to(FSM_STATE_WATER_SHORTAGE);
                 return;
             }
-            if (low_pressure && need_water_confirmed && !fsm_ctx.standby_manual) {
+            if (low_pressure && need_water_confirmed &&
+                !fsm_ctx.standby_manual && !fsm_ctx.maintenance_hold) {
                 transition_to(FSM_STATE_PRODUCTION);
                 return;
             }
@@ -1071,11 +1027,23 @@ static void check_inputs(void)
 
         case FSM_STATE_NORMAL_FLUSH:
             if (leak_confirmed) {
+                if (fsm_ctx.filter_flush_mode) {
+                    settle_flush_operation(true, true);  // 漏水前总结算换芯冲洗
+                }
                 stop_all_outputs();
                 transition_to(FSM_STATE_LEAK_ALARM);
                 return;
             }
             if (!low_pressure) {
+                if (fsm_ctx.filter_flush_mode) {
+                    // 换芯冲洗中确认缺水：立即停泵、总结算并锁存STOP，不自动恢复
+                    uint64_t sec = settle_flush_operation(true, true);
+                    stop_all_outputs();
+                    ESP_LOGE(TAG, "换芯冲洗中检测到缺水，已停止并锁存（运行%llu秒）", sec);
+                    record_stop(STOP_TYPE_WATER_SHORTAGE, "换芯冲洗中检测到缺水");
+                    transition_to(FSM_STATE_STOP);
+                    return;
+                }
                 ESP_LOGW(TAG, "常规冲洗中断：检测到缺水");
                 stop_all_outputs();
                 transition_to(FSM_STATE_WATER_SHORTAGE);
@@ -1085,8 +1053,8 @@ static void check_inputs(void)
 
         case FSM_STATE_PURE_FLUSH:
             // 纯水洗膜期间的特殊处理：用户用水导致压力下降
-            // 仅在 FLUSH_PHASE_RUNNING 阶段检查 tank_pressure，避免水锤过渡阶段（停泵/关阀）被误中断
-            if (fsm_ctx.current_phase == FLUSH_PHASE_RUNNING && tank_pressure) {
+            // 仅在 FSM_FLUSH_PHASE_RUNNING 阶段检查 tank_pressure，避免水锤过渡阶段（停泵/关阀）被误中断
+            if (fsm_ctx.current_phase == FSM_FLUSH_PHASE_RUNNING && tank_pressure) {
                 // 压力桶压力开关闭合 = 用户正在用水/桶空
                 ESP_LOGI(TAG, "纯水洗膜中断：检测到用水需求，停止洗膜进入待机");
                 stop_all_outputs();
@@ -1169,96 +1137,199 @@ static void fsm_task(void *arg)
         esp_task_wdt_reset();
 
         if (xQueueReceive(fsm_ctx.event_queue, &event, pdMS_TO_TICKS(CHECK_INTERVAL_MS)) == pdTRUE) {
+            fsm_state_t st = fsm_ctx.current_state;
+
             if (event == FSM_EVENT_RESET) {
-                if (fsm_ctx.current_state == FSM_STATE_STOP ||
-                    fsm_ctx.current_state == FSM_STATE_LEAK_ALARM) {
+                // STOP/LEAK_ALARM只能由复位退出；安全待机维护锁也可用复位解除
+                if (st == FSM_STATE_STOP || st == FSM_STATE_LEAK_ALARM) {
                     ESP_LOGI(TAG, "停止复位");
                     fsm_ctx.runtime_data.low_pressure_occurred = false;
                     fsm_ctx.leak_detected = false;
                     fsm_ctx.leak_confirmed_logged = false;
                     fsm_ctx.leak_detect_start_time = 0;
                     fsm_ctx.standby_manual = false;
+                    fsm_ctx.maintenance_hold = false;
+                    fsm_ctx.filter_flush_mode = false;
+                    fsm_ctx.flush_start_time = 0;
+                    fsm_ctx.production_start_time = 0;
+                    fsm_ctx.pending_flush_duration_sec = 0;
                     gpio_driver_clear_emergency();  // 解除GPIO紧急锁定，允许输出操作
                     transition_to(FSM_STATE_STANDBY);
+                } else if (st == FSM_STATE_STANDBY && fsm_ctx.maintenance_hold) {
+                    ESP_LOGI(TAG, "维护锁已解除，允许自动制水");
+                    fsm_ctx.maintenance_hold = false;
+                    fsm_ctx.standby_manual = false;
                 }
             } else if (event == FSM_EVENT_FORCE_FLUSH) {
-                if (fsm_ctx.current_state == FSM_STATE_STANDBY) {
+                if (st == FSM_STATE_STANDBY) {
                     fsm_ctx.standby_manual = false;
+                    fsm_ctx.maintenance_hold = false;
                     transition_to(FSM_STATE_NORMAL_FLUSH);
                 }
             } else if (event == FSM_EVENT_FORCE_PRODUCTION) {
-                if (fsm_ctx.current_state == FSM_STATE_STANDBY) {
+                if (st == FSM_STATE_STANDBY) {
                     fsm_ctx.standby_manual = false;
+                    fsm_ctx.maintenance_hold = false;
                     transition_to(FSM_STATE_PRODUCTION);
                 }
             } else if (event == FSM_EVENT_NORMAL_FLUSH) {
-                // 网页面板：切换到常规冲洗（禁止从制水等状态切入，防止污染计时）
-                if (fsm_ctx.current_state == FSM_STATE_STANDBY ||
-                    fsm_ctx.current_state == FSM_STATE_NORMAL_FLUSH ||
-                    fsm_ctx.current_state == FSM_STATE_PURE_FLUSH) {
-                    ESP_LOGI(TAG, "网页控制：切换到常规冲洗");
-                    fsm_ctx.short_production = false;  // 手动冲洗按正常时间
-                    transition_to(FSM_STATE_NORMAL_FLUSH);
+                // 仅允许从待机/冲洗类状态切入，避免污染制水计时
+                if (st == FSM_STATE_STANDBY || st == FSM_STATE_NORMAL_FLUSH ||
+                    st == FSM_STATE_PURE_FLUSH) {
+                    bool was_filter = fsm_ctx.filter_flush_mode;
+                    if (st == FSM_STATE_STANDBY) {
+                        fsm_ctx.maintenance_hold = false;
+                        fsm_ctx.standby_manual = false;
+                    }
+                    ESP_LOGI(TAG, "网页控制：切换到常规冲洗%s",
+                             was_filter ? "（退出换芯冲洗）" : "");
+                    if (was_filter) {
+                        uint64_t sec = settle_flush_operation(true, true);
+                        ESP_LOGI(TAG, "换芯冲洗提前结束，已运行%llu秒", sec);
+                        stop_all_outputs();
+                    } else if (st == FSM_STATE_PURE_FLUSH) {
+                        settle_flush_operation(true, false);  // 纯水段提前结束
+                    }
+                    fsm_ctx.short_production = false;
+                    if (st != FSM_STATE_NORMAL_FLUSH) {
+                        transition_to(FSM_STATE_NORMAL_FLUSH);
+                    }
+                    // st==NORMAL_FLUSH时主状态不变：settle后phase=NONE，下一轮execute会重新开始
                 }
             } else if (event == FSM_EVENT_PURE_FLUSH) {
-                // 网页面板：切换到纯水洗膜（禁止从制水等状态切入，防止污染计时）
-                if (fsm_ctx.current_state == FSM_STATE_STANDBY ||
-                    fsm_ctx.current_state == FSM_STATE_NORMAL_FLUSH ||
-                    fsm_ctx.current_state == FSM_STATE_PURE_FLUSH) {
-                    ESP_LOGI(TAG, "网页控制：切换到纯水洗膜");
+                if (st == FSM_STATE_STANDBY || st == FSM_STATE_NORMAL_FLUSH ||
+                    st == FSM_STATE_PURE_FLUSH) {
+                    bool was_filter = fsm_ctx.filter_flush_mode;
+                    if (st == FSM_STATE_STANDBY) {
+                        fsm_ctx.maintenance_hold = false;
+                        fsm_ctx.standby_manual = false;
+                    }
+                    ESP_LOGI(TAG, "网页控制：切换到纯水洗膜%s",
+                             was_filter ? "（退出换芯冲洗）" : "");
+                    if (was_filter) {
+                        uint64_t sec = settle_flush_operation(true, true);
+                        ESP_LOGI(TAG, "换芯冲洗提前结束，已运行%llu秒", sec);
+                        stop_all_outputs();
+                    } else if (st == FSM_STATE_NORMAL_FLUSH) {
+                        settle_flush_operation(false, true);  // 常规段提前结束，每日次数由纯水完成时计
+                    }
                     fsm_ctx.short_production = false;
-                    transition_to(FSM_STATE_PURE_FLUSH);
+                    if (st != FSM_STATE_PURE_FLUSH) {
+                        transition_to(FSM_STATE_PURE_FLUSH);
+                    }
                 }
             } else if (event == FSM_EVENT_GO_STANDBY) {
-                // 网页面板：切换到待机（任意状态可切入）
+                // 锁存状态不允许绕过RESET进入待机
+                if (st == FSM_STATE_STOP || st == FSM_STATE_LEAK_ALARM) {
+                    ESP_LOGW(TAG, "拒绝待机命令：当前状态%s需先复位", state_names[st]);
+                    goto event_handled;
+                }
                 ESP_LOGI(TAG, "网页控制：切换到待机");
-                // 清理未统计的制水/冲洗时间
+                if (fsm_ctx.filter_flush_mode) {
+                    uint64_t sec = settle_flush_operation(true, true);
+                    ESP_LOGI(TAG, "换芯冲洗提前结束，已运行%llu秒", sec);
+                } else if (fsm_ctx.flush_start_time > 0) {
+                    settle_flush_operation(true, st == FSM_STATE_NORMAL_FLUSH);
+                }
+                // 清理未统计的制水时间（helper内部累计总时长）
                 {
                     uint64_t prod_dur = 0;
                     accumulate_production_water(true, true, &prod_dur);
-                    if (prod_dur > 0) {
-                        fsm_ctx.runtime_data.total_production_time_sec += prod_dur;
-                    }
-                }
-                {
-                    uint64_t flush_dur = accumulate_flush_water(true, true);
-                    if (flush_dur > 0) {
-                        // flush time already accumulated inside helper
-                    }
+                    (void)prod_dur;
                 }
                 stop_all_outputs();
                 fsm_ctx.leak_detected = false;
                 fsm_ctx.leak_confirmed_logged = false;
                 fsm_ctx.leak_detect_start_time = 0;
                 fsm_ctx.standby_manual = true;  // 阻止自动进入制水
-                fsm_ctx.filter_flush_mode = false;  // 取消换芯冲洗
                 transition_to(FSM_STATE_STANDBY);
             } else if (event == FSM_EVENT_SHUTDOWN) {
-                // 网页面板：停机（进入停止前先累计未统计的水量）
+                if (st == FSM_STATE_STOP || st == FSM_STATE_LEAK_ALARM) {
+                    ESP_LOGW(TAG, "拒绝停机命令：当前已处于%s", state_names[st]);
+                    goto event_handled;
+                }
                 ESP_LOGI(TAG, "网页控制：停机");
+                if (fsm_ctx.filter_flush_mode) {
+                    uint64_t sec = settle_flush_operation(true, true);
+                    ESP_LOGI(TAG, "换芯冲洗提前结束，已运行%llu秒", sec);
+                } else if (fsm_ctx.flush_start_time > 0) {
+                    settle_flush_operation(true, st == FSM_STATE_NORMAL_FLUSH);
+                }
                 {
                     uint64_t prod_dur = 0;
                     accumulate_production_water(true, true, &prod_dur);
-                    if (prod_dur > 0) {
-                        fsm_ctx.runtime_data.total_production_time_sec += prod_dur;
-                    }
+                    (void)prod_dur;
                 }
-                accumulate_flush_water(true, true);
                 stop_all_outputs();
                 transition_to(FSM_STATE_STOP);
+            } else if (event == FSM_EVENT_PREPARE_MAINTENANCE) {
+                ESP_LOGI(TAG, "维护准备：结算当前周期并进入安全待机");
+                uint64_t prod_dur = 0;
+                accumulate_production_water(true, true, &prod_dur);
+                (void)prod_dur;
+                if (fsm_ctx.filter_flush_mode) {
+                    uint64_t sec = settle_flush_operation(true, true);
+                    ESP_LOGI(TAG, "换芯冲洗结束结算: %llu秒", sec);
+                } else if (fsm_ctx.flush_start_time > 0) {
+                    settle_flush_operation(true, st == FSM_STATE_NORMAL_FLUSH);
+                }
+                stop_all_outputs();
+                fsm_ctx.maintenance_hold = true;
+                fsm_ctx.standby_manual = true;
+                transition_to(FSM_STATE_STANDBY);
+
+                esp_err_t sync_err = config_manager_sync_fsm_stats(
+                    fsm_ctx.runtime_data.total_production_cycles,
+                    fsm_ctx.runtime_data.total_flush_cycles,
+                    fsm_ctx.runtime_data.total_production_time_sec,
+                    fsm_ctx.runtime_data.total_flush_time_sec);
+                if (sync_err == ESP_OK) {
+                    fsm_ctx.runtime_dirty = false;
+                }
+                fsm_ctx.maintenance_result = sync_err;
+                if (fsm_ctx.maintenance_sync) {
+                    xSemaphoreGive(fsm_ctx.maintenance_sync);
+                }
             } else if (event == FSM_EVENT_FILTER_FLUSH) {
-                // 网页面板：启动换芯冲洗（仅普通冲洗，持续1小时）
-                if (fsm_ctx.current_state == FSM_STATE_STANDBY ||
-                    fsm_ctx.current_state == FSM_STATE_NORMAL_FLUSH ||
-                    fsm_ctx.current_state == FSM_STATE_PURE_FLUSH) {
-                    ESP_LOGI(TAG, "网页控制：启动换芯冲洗（1小时）");
-                    fsm_ctx.filter_flush_mode = true;
-                    fsm_ctx.filter_flush_start = esp_timer_get_time();
-                    fsm_ctx.short_production = false;
-                    fsm_ctx.current_phase = FLUSH_PHASE_NONE;
+                // 换芯冲洗：连续普通冲洗至换芯总时长，不切纯水
+                if (st != FSM_STATE_STANDBY && st != FSM_STATE_NORMAL_FLUSH &&
+                    st != FSM_STATE_PURE_FLUSH) {
+                    ESP_LOGW(TAG, "拒绝启动换芯冲洗：当前状态%s", state_names[st]);
+                    goto event_handled;
+                }
+                if (st == FSM_STATE_NORMAL_FLUSH && fsm_ctx.filter_flush_mode) {
+                    ESP_LOGI(TAG, "换芯冲洗已在运行，忽略重复启动命令");
+                    goto event_handled;
+                }
+                if (st == FSM_STATE_STANDBY) {
+                    fsm_ctx.maintenance_hold = false;
+                    fsm_ctx.standby_manual = false;
+                }
+
+                ESP_LOGI(TAG, "网页控制：启动换芯冲洗（%lu秒连续冲洗，当前%s）",
+                         (unsigned long)fsm_ctx.filter_flush_duration_sec, state_names[st]);
+
+                // 先结算并清理旧活动段，再切换主状态；跨状态时最后才发布新换芯模式，
+                // 防止旧状态退出逻辑把新模式清掉（实机PURE_FLUSH启动失败根因）。
+                if (st == FSM_STATE_NORMAL_FLUSH) {
+                    settle_flush_operation(false, true);
+                    stop_all_outputs();
+                } else if (st == FSM_STATE_PURE_FLUSH) {
+                    settle_flush_operation(true, false);
+                    stop_all_outputs();
+                }
+                fsm_ctx.short_production = false;
+                fsm_ctx.pending_flush_duration_sec = 0;
+
+                if (st != FSM_STATE_NORMAL_FLUSH) {
                     transition_to(FSM_STATE_NORMAL_FLUSH);
                 }
+                fsm_ctx.filter_flush_mode = true;
+                fsm_ctx.current_phase = FSM_FLUSH_PHASE_NONE;
+                fsm_ctx.flush_start_time = 0;  // 泵启动时由execute_normal_flush设置
             }
+event_handled:
+            ;
         }
 
         check_inputs();
@@ -1277,13 +1348,13 @@ static void fsm_task(void *arg)
         if (periodic_save_counter >= save_ticks) {
             // FSM运行统计脏时才同步（避免无意义调用）
             if (fsm_ctx.runtime_dirty) {
-                config_manager_sync_fsm_stats(
-                    fsm_ctx.runtime_data.total_production_cycles,
-                    fsm_ctx.runtime_data.total_flush_cycles,
-                    fsm_ctx.runtime_data.total_production_time_sec,
-                    fsm_ctx.runtime_data.total_flush_time_sec
-                );
-                fsm_ctx.runtime_dirty = false;  // 清除脏标志
+                if (config_manager_sync_fsm_stats(
+                        fsm_ctx.runtime_data.total_production_cycles,
+                        fsm_ctx.runtime_data.total_flush_cycles,
+                        fsm_ctx.runtime_data.total_production_time_sec,
+                        fsm_ctx.runtime_data.total_flush_time_sec) == ESP_OK) {
+                    fsm_ctx.runtime_dirty = false;  // 仅同步成功才清除
+                }
             }
             // 调用统一保存接口（滤芯+历史记录）
             config_manager_periodic_save_all(save_interval_sec);
@@ -1360,6 +1431,22 @@ esp_err_t fsm_init(void)
         return ESP_ERR_NO_MEM;
     }
 
+    // 维护协调原语（计划重启/NVS整理串行化）
+    fsm_ctx.maintenance_mutex = xSemaphoreCreateMutex();
+    fsm_ctx.maintenance_sync = xSemaphoreCreateBinary();
+    if (!fsm_ctx.maintenance_mutex || !fsm_ctx.maintenance_sync) {
+        ESP_LOGE(TAG, "创建维护协调信号量失败");
+        if (fsm_ctx.maintenance_mutex) vSemaphoreDelete(fsm_ctx.maintenance_mutex);
+        if (fsm_ctx.maintenance_sync) vSemaphoreDelete(fsm_ctx.maintenance_sync);
+        vSemaphoreDelete(fsm_ctx.runtime_data_mutex);
+        vQueueDelete(fsm_ctx.event_queue);
+        fsm_ctx.runtime_data_mutex = NULL;
+        fsm_ctx.maintenance_mutex = NULL;
+        fsm_ctx.maintenance_sync = NULL;
+        fsm_ctx.event_queue = NULL;
+        return ESP_ERR_NO_MEM;
+    }
+
     // 初始化默认配置
     fsm_ctx.production_timeout_sec = PRODUCTION_TIMEOUT_DEFAULT_SEC;
     fsm_ctx.normal_flush_duration_sec = NORMAL_FLUSH_DURATION_DEFAULT_SEC;
@@ -1409,8 +1496,14 @@ esp_err_t fsm_init(void)
     fsm_ctx.tank_full_detect_start_time = 0;
     fsm_ctx.need_water_detected = false;
     fsm_ctx.need_water_detect_start_time = 0;
-    fsm_ctx.current_phase = FLUSH_PHASE_NONE;
+    fsm_ctx.current_phase = FSM_FLUSH_PHASE_NONE;
     fsm_ctx.standby_manual = false;
+    fsm_ctx.filter_flush_mode = false;
+    fsm_ctx.filter_flush_elapsed_sec = 0;
+    fsm_ctx.filter_flush_remaining_sec = 0;
+    fsm_ctx.low_pressure_stable = true;
+    fsm_ctx.tank_pressure_stable = false;
+    fsm_ctx.water_leak_stable = false;
 
     fsm_ctx.initialized = true;
     return ESP_OK;
@@ -1433,6 +1526,14 @@ esp_err_t fsm_deinit(void)
     if (fsm_ctx.runtime_data_mutex) {
         vSemaphoreDelete(fsm_ctx.runtime_data_mutex);
         fsm_ctx.runtime_data_mutex = NULL;
+    }
+    if (fsm_ctx.maintenance_mutex) {
+        vSemaphoreDelete(fsm_ctx.maintenance_mutex);
+        fsm_ctx.maintenance_mutex = NULL;
+    }
+    if (fsm_ctx.maintenance_sync) {
+        vSemaphoreDelete(fsm_ctx.maintenance_sync);
+        fsm_ctx.maintenance_sync = NULL;
     }
 
     fsm_ctx.initialized = false;
@@ -1535,6 +1636,26 @@ fsm_state_t fsm_get_state(void)
     return state;
 }
 
+esp_err_t fsm_get_snapshot(fsm_snapshot_t *snap)
+{
+    if (!snap) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    taskENTER_CRITICAL(&fsm_spinlock);
+    snap->state = fsm_ctx.current_state;
+    snap->previous_state = fsm_ctx.previous_state;
+    snap->filter_flush_mode = fsm_ctx.filter_flush_mode;
+    snap->phase = (fsm_flush_phase_t)fsm_ctx.current_phase;
+    snap->filter_flush_elapsed_sec = fsm_ctx.filter_flush_elapsed_sec;
+    snap->filter_flush_remaining_sec = fsm_ctx.filter_flush_remaining_sec;
+    snap->low_pressure_present = fsm_ctx.low_pressure_stable;
+    snap->tank_need_water = fsm_ctx.tank_pressure_stable;
+    snap->water_leak = fsm_ctx.water_leak_stable;
+    taskEXIT_CRITICAL(&fsm_spinlock);
+    return ESP_OK;
+}
+
 const char* fsm_get_state_name(fsm_state_t state)
 {
     if (state < FSM_STATE_COUNT) {
@@ -1618,7 +1739,6 @@ esp_err_t fsm_reset_runtime_data(void)
 
     if (xSemaphoreTake(fsm_ctx.runtime_data_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
         memset(&fsm_ctx.runtime_data, 0, sizeof(fsm_runtime_data_t));
-        fsm_ctx.stop_history_index = 0;
         xSemaphoreGive(fsm_ctx.runtime_data_mutex);
         ESP_LOGI(TAG, "运行数据已重置");
         return ESP_OK;
@@ -1633,7 +1753,7 @@ esp_err_t fsm_force_save_runtime(void)
         return ESP_ERR_INVALID_STATE;
     }
 
-    /* mutex内拷贝统计值并清除脏标志，与周期保存路径(:1270)行为一致 */
+    /* 在mutex内同步统计，成功后才清除脏标志，避免同步失败丢失更新 */
     uint32_t prod_cycles, flush_cycles;
     uint64_t prod_time_sec, flush_time_sec;
     if (xSemaphoreTake(fsm_ctx.runtime_data_mutex, pdMS_TO_TICKS(500)) != pdTRUE) {
@@ -1644,12 +1764,13 @@ esp_err_t fsm_force_save_runtime(void)
     flush_cycles = fsm_ctx.runtime_data.total_flush_cycles;
     prod_time_sec = fsm_ctx.runtime_data.total_production_time_sec;
     flush_time_sec = fsm_ctx.runtime_data.total_flush_time_sec;
-    fsm_ctx.runtime_dirty = false;
-    xSemaphoreGive(fsm_ctx.runtime_data_mutex);
 
-    /* 同步到config_manager内存（由其统一持久化到water_purifier命名空间fsm_*键） */
-    config_manager_sync_fsm_stats(prod_cycles, flush_cycles, prod_time_sec, flush_time_sec);
-    return ESP_OK;
+    esp_err_t err = config_manager_sync_fsm_stats(prod_cycles, flush_cycles, prod_time_sec, flush_time_sec);
+    if (err == ESP_OK) {
+        fsm_ctx.runtime_dirty = false;
+    }
+    xSemaphoreGive(fsm_ctx.runtime_data_mutex);
+    return err;
 }
 
 esp_err_t fsm_clear_stop(void)
@@ -1660,41 +1781,6 @@ esp_err_t fsm_clear_stop(void)
         return fsm_send_event(FSM_EVENT_RESET);
     }
     return ESP_ERR_INVALID_STATE;
-}
-
-uint32_t fsm_get_stop_history(stop_record_t *records, uint32_t max_count)
-{
-    if (!records || max_count == 0) {
-        return 0;
-    }
-
-    if (!fsm_ctx.runtime_data_mutex) {
-        ESP_LOGE(TAG, "运行数据mutex未初始化");
-        return 0;
-    }
-
-    if (xSemaphoreTake(fsm_ctx.runtime_data_mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
-        ESP_LOGW(TAG, "获取mutex超时，返回0条记录");
-        return 0;
-    }
-
-    uint32_t total_written = fsm_ctx.stop_history_index;
-    /* 已写入的总记录数决定了有多少有效记录 */
-    uint32_t valid_count = (total_written < 16) ? total_written : 16;
-    uint32_t count = (valid_count < max_count) ? valid_count : max_count;
-
-    /* 从最旧的记录开始复制：
-     * - 若总记录数<16，最旧在索引0
-     * - 若总记录数>=16，最旧在当前写入位置（下一个将被覆盖的位置）
-     */
-    uint32_t oldest_idx = (total_written < 16) ? 0 : (total_written % 16);
-    for (uint32_t i = 0; i < count; i++) {
-        uint32_t idx = (oldest_idx + i) % 16;
-        memcpy(&records[i], &fsm_ctx.stop_history[idx], sizeof(stop_record_t));
-    }
-
-    xSemaphoreGive(fsm_ctx.runtime_data_mutex);
-    return count;
 }
 
 // ==================== 配置接口实现 ====================
@@ -1795,8 +1881,9 @@ esp_err_t fsm_manual_start_flush(void)
 
 esp_err_t fsm_manual_normal_flush(void)
 {
-    if (fsm_ctx.current_state == FSM_STATE_STOP ||
-        fsm_ctx.current_state == FSM_STATE_LEAK_ALARM) {
+    fsm_state_t st = fsm_get_state();
+    if (st != FSM_STATE_STANDBY && st != FSM_STATE_NORMAL_FLUSH &&
+        st != FSM_STATE_PURE_FLUSH) {
         return ESP_ERR_INVALID_STATE;
     }
     return fsm_send_event(FSM_EVENT_NORMAL_FLUSH);
@@ -1804,8 +1891,9 @@ esp_err_t fsm_manual_normal_flush(void)
 
 esp_err_t fsm_manual_pure_flush(void)
 {
-    if (fsm_ctx.current_state == FSM_STATE_STOP ||
-        fsm_ctx.current_state == FSM_STATE_LEAK_ALARM) {
+    fsm_state_t st = fsm_get_state();
+    if (st != FSM_STATE_STANDBY && st != FSM_STATE_NORMAL_FLUSH &&
+        st != FSM_STATE_PURE_FLUSH) {
         return ESP_ERR_INVALID_STATE;
     }
     return fsm_send_event(FSM_EVENT_PURE_FLUSH);
@@ -1813,8 +1901,9 @@ esp_err_t fsm_manual_pure_flush(void)
 
 esp_err_t fsm_manual_filter_flush(void)
 {
-    if (fsm_ctx.current_state == FSM_STATE_STOP ||
-        fsm_ctx.current_state == FSM_STATE_LEAK_ALARM) {
+    fsm_state_t st = fsm_get_state();
+    if (st != FSM_STATE_STANDBY && st != FSM_STATE_NORMAL_FLUSH &&
+        st != FSM_STATE_PURE_FLUSH) {
         return ESP_ERR_INVALID_STATE;
     }
     return fsm_send_event(FSM_EVENT_FILTER_FLUSH);
@@ -1822,11 +1911,19 @@ esp_err_t fsm_manual_filter_flush(void)
 
 esp_err_t fsm_manual_go_standby(void)
 {
+    fsm_state_t st = fsm_get_state();
+    if (st == FSM_STATE_STOP || st == FSM_STATE_LEAK_ALARM) {
+        return ESP_ERR_INVALID_STATE;  // 锁存状态只能RESET退出
+    }
     return fsm_send_event(FSM_EVENT_GO_STANDBY);
 }
 
 esp_err_t fsm_manual_shutdown(void)
 {
+    fsm_state_t st = fsm_get_state();
+    if (st == FSM_STATE_STOP || st == FSM_STATE_LEAK_ALARM) {
+        return ESP_ERR_INVALID_STATE;
+    }
     return fsm_send_event(FSM_EVENT_SHUTDOWN);
 }
 
@@ -1834,6 +1931,36 @@ esp_err_t fsm_force_standby(void)
 {
     // 与fsm_manual_go_standby功能相同，保留为向后兼容
     return fsm_manual_go_standby();
+}
+
+esp_err_t fsm_prepare_for_restart(uint32_t timeout_ms)
+{
+    if (!fsm_ctx.initialized || !fsm_ctx.event_queue ||
+        !fsm_ctx.maintenance_mutex || !fsm_ctx.maintenance_sync) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    if (xSemaphoreTake(fsm_ctx.maintenance_mutex, pdMS_TO_TICKS(timeout_ms)) != pdTRUE) {
+        ESP_LOGW(TAG, "维护准备：已有其他维护请求进行中");
+        return ESP_ERR_TIMEOUT;
+    }
+
+    // 清除可能残留的完成信号，避免把上一次结果误认为本次完成
+    while (xSemaphoreTake(fsm_ctx.maintenance_sync, 0) == pdTRUE) {}
+
+    fsm_ctx.maintenance_result = ESP_ERR_TIMEOUT;  // 超时默认值
+    esp_err_t err = fsm_send_event(FSM_EVENT_PREPARE_MAINTENANCE);
+    if (err == ESP_OK) {
+        if (xSemaphoreTake(fsm_ctx.maintenance_sync, pdMS_TO_TICKS(timeout_ms)) == pdTRUE) {
+            err = fsm_ctx.maintenance_result;
+        } else {
+            ESP_LOGE(TAG, "维护准备：FSM任务响应超时");
+            err = ESP_ERR_TIMEOUT;
+        }
+    }
+
+    xSemaphoreGive(fsm_ctx.maintenance_mutex);
+    return err;
 }
 
 esp_err_t fsm_set_production_rate_by_membrane(uint8_t ro_type)

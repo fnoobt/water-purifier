@@ -56,14 +56,23 @@ esp_err_t gpio_driver_set_relay_trigger_level(uint8_t level)
 {
     uint8_t new_level = (level == 0) ? 0 : 1;
     /* 必须获取mutex才能修改，拒绝无保护访问以避免竞态 */
-    if (output_mutex && xSemaphoreTake(output_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-        output_state.relay_trigger_level = new_level;
-        xSemaphoreGive(output_mutex);
-        ESP_LOGI(TAG, "继电器触发电平设置为: %s", new_level ? "高电平" : "低电平");
-        return ESP_OK;
+    if (!output_mutex || xSemaphoreTake(output_mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+        ESP_LOGE(TAG, "设置继电器触发电平失败：mutex获取超时");
+        return ESP_ERR_TIMEOUT;
     }
-    ESP_LOGE(TAG, "设置继电器触发电平失败：mutex获取超时");
-    return ESP_ERR_TIMEOUT;
+
+    // 运行中切换极性会让已开启输出的硬件语义反转，必须全部关闭后再改
+    if (output_state.inlet_valve || output_state.waste_valve ||
+        output_state.return_valve || output_state.boost_pump) {
+        xSemaphoreGive(output_mutex);
+        ESP_LOGW(TAG, "拒绝运行中修改继电器触发电平：请先停止/待机");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    output_state.relay_trigger_level = new_level;
+    xSemaphoreGive(output_mutex);
+    ESP_LOGI(TAG, "继电器触发电平设置为: %s", new_level ? "高电平" : "低电平");
+    return ESP_OK;
 }
 
 uint8_t gpio_driver_get_relay_trigger_level(void)
@@ -111,7 +120,22 @@ esp_err_t gpio_driver_init_inputs(void)
 
 // ==================== 输出初始化 ====================
 
-esp_err_t gpio_driver_init_outputs(void)
+/**
+ * @brief 安全初始化单个继电器输出
+ * @note 必须在启用输出方向前写入关闭电平，避免高触发继电器在上电配置阶段误动作
+ */
+static esp_err_t init_output_pin_safe(gpio_num_t pin, int inactive_level)
+{
+    esp_err_t ret = gpio_reset_pin(pin);
+    if (ret != ESP_OK) return ret;
+
+    ret = gpio_set_level(pin, inactive_level);  // 先写输出锁存
+    if (ret != ESP_OK) return ret;
+
+    return gpio_set_direction(pin, GPIO_MODE_OUTPUT);  // 再启用输出
+}
+
+esp_err_t gpio_driver_init_outputs(uint8_t relay_trigger_level)
 {
     esp_err_t ret;
 
@@ -124,69 +148,35 @@ esp_err_t gpio_driver_init_outputs(void)
         }
     }
 
-    // 获取当前触发电平（此时已有mutex保护）
-    uint8_t trigger_level = gpio_driver_get_relay_trigger_level();
+    // 初始化阶段直接使用传入电平，毫秒级完成，无需等待运行时配置
+    uint8_t trigger_level = relay_trigger_level ? 1 : 0;
     uint8_t inactive_level = trigger_level ? 0 : 1;
 
-    // 配置进水电磁阀 (GPIO0)
-    ret = gpio_reset_pin(GPIO_INLET_VALVE);
-    if (ret != ESP_OK) {
-        vSemaphoreDelete(output_mutex);
-        output_mutex = NULL;
-        return ret;
+    if (xSemaphoreTake(output_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        output_state.relay_trigger_level = trigger_level;
+        output_state.inlet_valve = false;
+        output_state.waste_valve = false;
+        output_state.return_valve = false;
+        output_state.boost_pump = false;
+        xSemaphoreGive(output_mutex);
     }
-    ret = gpio_set_direction(GPIO_INLET_VALVE, GPIO_MODE_OUTPUT);
-    if (ret != ESP_OK) {
-        vSemaphoreDelete(output_mutex);
-        output_mutex = NULL;
-        return ret;
-    }
-    gpio_set_level(GPIO_INLET_VALVE, inactive_level);
 
-    // 配置废水电磁阀 (GPIO1)
-    ret = gpio_reset_pin(GPIO_WASTE_VALVE);
-    if (ret != ESP_OK) {
-        vSemaphoreDelete(output_mutex);
-        output_mutex = NULL;
-        return ret;
+    static const gpio_num_t output_pins[] = {
+        GPIO_INLET_VALVE, GPIO_WASTE_VALVE, GPIO_RETURN_VALVE, GPIO_BOOST_PUMP
+    };
+    for (size_t i = 0; i < sizeof(output_pins) / sizeof(output_pins[0]); i++) {
+        ret = init_output_pin_safe(output_pins[i], inactive_level);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "输出GPIO %d 初始化失败: %s", output_pins[i], esp_err_to_name(ret));
+            // 尽力保持已配置通道为关闭电平，避免部分通道处于有效电平
+            for (size_t j = 0; j < i; j++) {
+                gpio_set_level(output_pins[j], inactive_level);
+            }
+            vSemaphoreDelete(output_mutex);
+            output_mutex = NULL;
+            return ret;
+        }
     }
-    ret = gpio_set_direction(GPIO_WASTE_VALVE, GPIO_MODE_OUTPUT);
-    if (ret != ESP_OK) {
-        vSemaphoreDelete(output_mutex);
-        output_mutex = NULL;
-        return ret;
-    }
-    gpio_set_level(GPIO_WASTE_VALVE, inactive_level);
-
-    // 配置回水电磁阀 (GPIO4)
-    ret = gpio_reset_pin(GPIO_RETURN_VALVE);
-    if (ret != ESP_OK) {
-        vSemaphoreDelete(output_mutex);
-        output_mutex = NULL;
-        return ret;
-    }
-    ret = gpio_set_direction(GPIO_RETURN_VALVE, GPIO_MODE_OUTPUT);
-    if (ret != ESP_OK) {
-        vSemaphoreDelete(output_mutex);
-        output_mutex = NULL;
-        return ret;
-    }
-    gpio_set_level(GPIO_RETURN_VALVE, inactive_level);
-
-    // 配置增压泵 (GPIO5)
-    ret = gpio_reset_pin(GPIO_BOOST_PUMP);
-    if (ret != ESP_OK) {
-        vSemaphoreDelete(output_mutex);
-        output_mutex = NULL;
-        return ret;
-    }
-    ret = gpio_set_direction(GPIO_BOOST_PUMP, GPIO_MODE_OUTPUT);
-    if (ret != ESP_OK) {
-        vSemaphoreDelete(output_mutex);
-        output_mutex = NULL;
-        return ret;
-    }
-    gpio_set_level(GPIO_BOOST_PUMP, inactive_level);
 
     ESP_LOGD(TAG, "输出GPIO初始化完成 (触发电平: %s)",
              trigger_level ? "高电平" : "低电平");

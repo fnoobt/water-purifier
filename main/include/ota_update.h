@@ -77,17 +77,24 @@ const char *ota_update_get_running_version(void);
 
 /**
  * @brief 恢复到factory出厂分区
- * @note 设置启动分区为factory并重启
+ * @note 仅设置启动分区，不保存/不重启；由调用方完成安全待机保存后决定是否重启
  * @return ESP_OK 成功，ESP_ERR_NOT_FOUND factory分区不存在
  */
 esp_err_t ota_update_revert_to_factory(void);
 
 /**
  * @brief 回滚到上一个OTA固件
- * @note 从ota_0切换到ota_1或反之，检查目标分区固件有效性
+ * @note 仅设置启动分区，不保存/不重启；由调用方完成安全待机保存后决定是否重启
  * @return ESP_OK 成功，ESP_ERR_NOT_FOUND 无可回滚分区，ESP_ERR_INVALID_STATE 目标分区无效
  */
 esp_err_t ota_update_rollback(void);
+
+/**
+ * @brief 撤销待应用的启动分区切换，恢复从当前运行分区启动
+ * @note 计划重启前保存失败时使用，避免下次意外重启应用未准备好的固件
+ * @return ESP_OK 成功
+ */
+esp_err_t ota_update_cancel_pending_boot(void);
 
 /**
  * @brief 预览固件信息（解析头部版本信息，不执行升级）

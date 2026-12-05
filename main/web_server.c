@@ -14,6 +14,7 @@
 #include "pm_manager.h"
 #include "history_logger.h"
 #include "ota_update.h"
+#include "log_ring.h"
 #include "esp_ota_ops.h"
 #include "esp_app_desc.h"
 #include "esp_partition.h"
@@ -81,65 +82,11 @@ static struct {
 
 // ==================== 日志拦截器 ====================
 
-#define LOG_BUF_SIZE 8192
-static char s_log_buf[LOG_BUF_SIZE];
-static volatile uint32_t s_log_head = 0;
-static volatile uint32_t s_log_tail = 0;
-static volatile uint32_t s_log_generation = 0;  // 生成计数器，用于检测缓冲区覆盖
-static portMUX_TYPE s_log_lock = portMUX_INITIALIZER_UNLOCKED;
-static vprintf_like_t s_original_vprintf = NULL;
-
-static void log_buf_write(const char *data, size_t len)
-{
-    taskENTER_CRITICAL(&s_log_lock);
-    for (size_t i = 0; i < len; i++) {
-        s_log_buf[s_log_head] = data[i];
-        s_log_head = (s_log_head + 1) % LOG_BUF_SIZE;
-        if (s_log_head == s_log_tail) {
-            s_log_tail = (s_log_tail + 1) % LOG_BUF_SIZE;
-            s_log_generation++;  // 缓冲区覆盖，递增生成计数器
-        }
-    }
-    taskEXIT_CRITICAL(&s_log_lock);
-}
-
-static int log_vprintf_hook(const char *fmt, va_list args)
-{
-    char buf[256];
-    int len = vsnprintf(buf, sizeof(buf), fmt, args);
-    if (len > 0) {
-        // vsnprintf返回理论长度（如果缓冲区足够大），实际写入最多sizeof(buf)-1字节
-        // 如果len >= sizeof(buf)，说明输出被截断，只写入sizeof(buf)-1字节（不含'\0'）
-        if (len >= (int)sizeof(buf)) {
-            len = (int)sizeof(buf) - 1;
-        }
-        log_buf_write(buf, len);
-    }
-    if (s_original_vprintf) {
-        return s_original_vprintf(fmt, args);
-    }
-    return 0;
-}
-
 esp_err_t web_server_init_log_interceptor(void)
 {
-    if (s_original_vprintf != NULL) return ESP_OK; // 已初始化
-    s_original_vprintf = esp_log_set_vprintf(log_vprintf_hook);
+    log_ring_start_interceptor();
     ESP_LOGI("WEB", "日志拦截器已启动");
     return ESP_OK;
-}
-
-/**
- * @brief 解析日志行首括号内的毫秒时间戳文本
- * @note  IDF日志以无符号打印esp_log_timestamp()（如 "2766429000"），
- *        预编译WiFi驱动以有符号%d打印同一uint32值（如 "-2107206213"）。
- *        运行24.86天后毫秒数超过INT32_MAX，atoi/atol会钳位到2147483647
- *        导致网页日志时间戳冻结；strtoll为64位解析不钳位，
- *        截断回uint32_t后两种文本形式都能还原真实值。
- */
-static uint32_t parse_log_timestamp_ms(const char *s)
-{
-    return (uint32_t)strtoll(s, NULL, 10);
 }
 
 // ==================== HTML页面 ====================
@@ -273,8 +220,8 @@ static const char html_page[] =
 "function $(id){return document.getElementById(id)}"
 "function formatSize(b){if(!b||b<=0)return'-';return b<1024?b+'B':b<1048576?(b/1024).toFixed(1)+'KB':(b/1048576).toFixed(2)+'MB';}"
 "function update(){fetch('/api/status').then(r=>r.json()).then(d=>{"
-"$('state').textContent=d.state;"
-"$('state').className='stat-value '+(d.state==='制水'?'good':d.state==='停止'?'error':d.state==='缺水'?'warn':'');"
+"if(d.mode==='filter_flush'&&d.filterRemaining!==undefined){var fm=Math.floor((d.filterRemaining||0)/60);$('state').textContent=d.state+' 剩余'+fm+'分';}else{$('state').textContent=d.state;}"
+"$('state').className='stat-value '+(d.state==='制水'||d.mode==='filter_flush'?'good':d.state==='停止'||d.state==='漏水报警'?'error':d.state==='缺水'?'warn':'');"
 "$('tds_in').textContent=d.tds_in?d.tds_in.toFixed(1)+' ppm':'-';"
 "$('tds_out').textContent=d.tds_out?d.tds_out.toFixed(1)+' ppm':'-';"
 "$('rate').textContent=d.rate?d.rate.toFixed(1)+'%':'-';"
@@ -628,18 +575,26 @@ static const char html_log_page[] =
 "let refreshTimer=null;"
 "let currentLevel='all';"
 "let refreshInterval=10;"
+"let logReqSeq=0;"
+"let logAbort=null;"
 "function fetchLogs(){"
+"const seq=++logReqSeq;"
+"if(logAbort)logAbort.abort();"
+"logAbort=new AbortController();"
 "const url='/api/logs/debug?level='+currentLevel;"
-"fetch(url,{credentials:'include'}).then(r=>{"
+"fetch(url,{credentials:'include',signal:logAbort.signal}).then(r=>{"
+"if(seq!==logReqSeq)throw new Error('stale');"
 "if(r.status===401){"
 "document.getElementById('logContent').innerHTML='<span style=\"color:#f44747\">认证已过期，请<a href=\"/logs\" style=\"color:#667eea\">重新登录</a></span>';"
 "if(refreshTimer)clearInterval(refreshTimer);"
-"return;"
+"throw new Error('stale');"
 "}"
+"if(!r.ok)throw new Error('HTTP '+r.status);"
 "return r.text();"
 "}).then(html=>{"
-"if(html)document.getElementById('logContent').innerHTML=html;"
+"if(seq===logReqSeq&&html)document.getElementById('logContent').innerHTML=html;"
 "}).catch(e=>{"
+"if(e.name==='AbortError'||e.message==='stale'||seq!==logReqSeq)return;"
 "document.getElementById('logContent').innerHTML='<span style=\"color:#f44747\">获取日志失败: '+e+'</span>';"
 "});}"
 "function startRefresh(){"
@@ -805,43 +760,56 @@ static esp_err_t handle_log_api(httpd_req_t *req)
     }
     set_session_cookie(req);
 
-    // 使用cJSON构建JSON数组
+    char *snap = malloc(LOG_RING_SIZE);
+    if (!snap) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "内存分配失败");
+        return ESP_FAIL;
+    }
+
+    size_t used = 0;
+    uint32_t gen = 0;
+    if (log_ring_snapshot(snap, LOG_RING_SIZE, &used, &gen) != 0) {
+        free(snap);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "日志快照失败");
+        return ESP_FAIL;
+    }
+
     cJSON *root = cJSON_CreateObject();
     if (!root) {
+        free(snap);
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "JSON alloc failed");
         return ESP_FAIL;
     }
 
     cJSON *lines_arr = cJSON_CreateArray();
-    uint32_t read_pos = s_log_tail;
-    uint32_t tail = s_log_head;
+    if (!lines_arr) {
+        cJSON_Delete(root);
+        free(snap);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "JSON alloc failed");
+        return ESP_FAIL;
+    }
 
-    while (read_pos != tail) {
-        char line[300];
-        int ln = 0;
-        int slen = 0;
-        while (read_pos != tail && slen < 290) {
-            char c = s_log_buf[read_pos];
-            if (c == '\n' || c == '\r') break;
-            line[ln++] = c;
-            read_pos = (read_pos + 1) % LOG_BUF_SIZE;
-            slen++;
-        }
-        if (slen == 0) {
-            read_pos = (read_pos + 1) % LOG_BUF_SIZE;
-            continue;
-        }
-        line[ln] = '\0';
-        cJSON_AddItemToArray(lines_arr, cJSON_CreateString(line));
+    size_t pos = 0;
+    while (pos < used) {
+        size_t start = pos;
+        while (pos < used && snap[pos] != '\n' && snap[pos] != '\r') pos++;
+        size_t line_len = pos - start;
 
-        // 跳过换行
-        while (read_pos != tail && (s_log_buf[read_pos] == '\n' || s_log_buf[read_pos] == '\r')) {
-            read_pos = (read_pos + 1) % LOG_BUF_SIZE;
+        if (line_len > 0) {
+            char line[LOG_LINE_MAX];
+            if (line_len >= sizeof(line)) line_len = sizeof(line) - 1;
+            memcpy(line, snap + start, line_len);
+            line[line_len] = '\0';
+            cJSON_AddItemToArray(lines_arr, cJSON_CreateString(line));
         }
+        while (pos < used && (snap[pos] == '\n' || snap[pos] == '\r')) pos++;
     }
 
     cJSON_AddItemToObject(root, "lines", lines_arr);
-    cJSON_AddNumberToObject(root, "nextPos", read_pos);
+    cJSON_AddNumberToObject(root, "nextPos", (double)used);
+    cJSON_AddNumberToObject(root, "generation", gen);
+
+    free(snap);
 
     char *resp = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
@@ -891,64 +859,49 @@ static esp_err_t handle_log_debug(httpd_req_t *req)
     time_t boot_wall = wifi_manager_get_boot_wall_clock_time();
     bool has_wall_time = (boot_wall > 0);
 
-    // 分配小块chunk缓冲区（仅1KB，vs 旧方案 18KB）
+    // 一致快照：所有扫描/格式化只访问线性快照，不再无锁读取共享ring
+    char *snap = malloc(LOG_RING_SIZE);
+    if (!snap) {
+        httpd_resp_set_type(req, "text/html");
+        return httpd_resp_send(req, "<span style='color:#d32f2f'>内存分配失败</span>", HTTPD_RESP_USE_STRLEN);
+    }
+    size_t used = 0;
+    uint32_t gen = 0;
+    if (log_ring_snapshot(snap, LOG_RING_SIZE, &used, &gen) != 0) {
+        free(snap);
+        httpd_resp_set_type(req, "text/html");
+        return httpd_resp_send(req, "<span style='color:#d32f2f'>日志快照失败</span>", HTTPD_RESP_USE_STRLEN);
+    }
+
     #define CHUNK_BUF_SIZE 1024
+    #define HTML_LINE_BUF_SIZE 1600  // 299字节全'&'转义后约1500字节
     char *chunk = malloc(CHUNK_BUF_SIZE);
-    if (!chunk) {
+    char *html = malloc(HTML_LINE_BUF_SIZE);
+    if (!chunk || !html) {
+        free(chunk);
+        free(html);
+        free(snap);
         httpd_resp_set_type(req, "text/html");
         return httpd_resp_send(req, "<span style='color:#d32f2f'>内存分配失败</span>", HTTPD_RESP_USE_STRLEN);
     }
     int cpos = 0;
 
-    // ==================== 第一步：发送HTML头部（CSS + 信息栏）====================
-    // 原子快照：在 critical section 内同时读取 head/tail/generation，防止中间被 writer 修改
-    uint32_t tail, head, gen;
-    taskENTER_CRITICAL(&s_log_lock);
-    tail = s_log_tail;
-    head = s_log_head;
-    gen = s_log_generation;
-    taskEXIT_CRITICAL(&s_log_lock);
-    // 当前墙钟与日志时钟快照（在head快照之后获取，保证buffer内所有行的时间戳不晚于now_log_ms）
-    // 用于按"日志年龄"换算每行墙钟时间，避免esp_log_timestamp()的uint32在49.7天回绕后时间错误
+    // 当前墙钟与日志时钟快照（在ring快照之后获取，保证行时间戳不晚于now_log_ms）
     time_t now_wall = time(NULL);
     uint32_t now_log_ms = esp_log_timestamp();
-    unsigned long used_bytes = (head >= tail) ? (head - tail) : (LOG_BUF_SIZE - tail + head);
 
-    // 解析最近一条日志的 boot_ms（从 head 向前回溯找最新完整行）
+    // 最近一行的启动毫秒时间戳（用于信息栏“最新Ns前”）
+    #define MAX_LOG_LINES 200
+    size_t line_starts[MAX_LOG_LINES];
+    int line_count = log_ring_collect_line_starts(snap, used, line_starts, MAX_LOG_LINES);
     uint32_t latest_boot_ms = 0;
-    if (head != tail) {
-        uint32_t p = head;
-        // 跳过行尾可能的 \r\n
-        do {
-            p = (p == 0) ? (LOG_BUF_SIZE - 1) : (p - 1);
-            if (s_log_buf[p] != '\n' && s_log_buf[p] != '\r') {
-                p = (p + 1) % LOG_BUF_SIZE;  // 恢复到最后一个内容字符
-                break;
-            }
-        } while (p != tail);
-        // 向前找行首
-        uint32_t line_end = p;
-        while (p != tail) {
-            p = (p == 0) ? (LOG_BUF_SIZE - 1) : (p - 1);
-            if (s_log_buf[p] == '\n' || s_log_buf[p] == '\r') {
-                p = (p + 1) % LOG_BUF_SIZE;
-                break;
-            }
-        }
-        // 解析 boot_ms：查找 '(' 和 ')' 之间的数字
-        uint32_t q = p;
-        while (q != line_end && s_log_buf[q] != '(') q = (q + 1) % LOG_BUF_SIZE;
-        if (q != line_end) {
-            uint32_t r = (q + 1) % LOG_BUF_SIZE;
-            char ts_buf[16];
-            int ts_len = 0;
-            while (r != line_end && s_log_buf[r] != ')' && ts_len < 15) {
-                ts_buf[ts_len++] = s_log_buf[r];
-                r = (r + 1) % LOG_BUF_SIZE;
-            }
-            ts_buf[ts_len] = '\0';
-            if (ts_len > 0) latest_boot_ms = parse_log_timestamp_ms(ts_buf);
-        }
+    if (line_count > 0) {
+        size_t start = line_starts[0];  // 最新的行
+        size_t end = used;
+        while (end > start && (snap[end - 1] == '\n' || snap[end - 1] == '\r')) end--;
+        size_t content_offset = 0;
+        char lvl = 0;
+        log_ring_parse_line(snap + start, end - start, &lvl, &latest_boot_ms, &content_offset);
     }
 
     httpd_resp_set_type(req, "text/html");
@@ -956,80 +909,35 @@ static esp_err_t handle_log_debug(httpd_req_t *req)
     int hlen = snprintf(header, sizeof(header),
         "<style>.E{color:#d32f2f;font-weight:bold}.W{color:#f57c00}.I{color:#388e3c}.D{color:#1976d2}</style>"
         "<div style='padding:4px 8px;border-bottom:1px solid #e0e0e0;font-size:10px;color:#888;background:#f0f0f0'>"
-        "缓冲区 %lu/%lu 字节 | %s | gen:%lu H:%lu T:%lu | 最新:%lus前 | 过滤: %s</div>",
-        used_bytes, (unsigned long)LOG_BUF_SIZE,
+        "缓冲区 %lu/%d 字节 | %s | gen:%lu | 最新:%lus前 | 过滤: %s</div>",
+        (unsigned long)used, LOG_RING_SIZE,
         has_wall_time ? "时间戳已同步" : "时间戳未同步",
-        (unsigned long)gen, (unsigned long)head, (unsigned long)tail,
+        (unsigned long)gen,
         (unsigned long)(latest_boot_ms > 0 ? (now_log_ms - latest_boot_ms) / 1000 : 0),
         level_filter);
-    // snprintf截断安全：即使hlen >= sizeof(header)，snprintf已保证null终止
-    // 但使用返回值作为实际长度，避免发送被截断的不完整HTML
     if (hlen >= (int)sizeof(header)) {
         hlen = sizeof(header) - 1;
     }
     httpd_resp_send_chunk(req, header, hlen);
 
-    // ==================== 第二步：逆向扫描定位最近200行的起始位置 ====================
-    #define MAX_LOG_LINES 200
-    uint32_t line_starts[MAX_LOG_LINES];
-    int line_count = 0;
-    {
-        uint32_t scan_pos = head;
-        int scan_line_len = 0;
-        while (scan_pos != tail && line_count < MAX_LOG_LINES) {
-            scan_pos = (scan_pos == 0) ? (LOG_BUF_SIZE - 1) : (scan_pos - 1);
-            char c = s_log_buf[scan_pos];
-            if (c == '\n' || c == '\r') {
-                if (scan_line_len > 0) {
-                    uint32_t ls = scan_pos + 1;
-                    if (ls >= LOG_BUF_SIZE) ls = 0;
-                    line_starts[line_count++] = ls;
-                    scan_line_len = 0;
-                }
-            } else {
-                if (scan_line_len < 299) scan_line_len++;
-            }
-        }
-    }
-
-    // ==================== 第三步：正向逐行输出，流式发送 ====================
-    char line_buf[300];
+    // 正向逐行输出最近200行，流式发送
+    char line_buf[LOG_LINE_MAX];
 
     for (int i = line_count - 1; i >= 0; i--) {
-        uint32_t read_pos = line_starts[i];
-        int line_len = 0;
-
-        // 读取一行原始内容
-        // 增加 read_pos != tail 防止穿越到已覆写的数据区域（消除交叉排列）
-        while (read_pos != head && read_pos != tail && line_len < 299) {
-            char c = s_log_buf[read_pos];
-            if (c == '\n' || c == '\r') break;
-            line_buf[line_len++] = c;
-            read_pos = (read_pos + 1) % LOG_BUF_SIZE;
-        }
+        size_t start = line_starts[i];
+        size_t end = start;
+        while (end < used && snap[end] != '\n' && snap[end] != '\r') end++;
+        size_t line_len = end - start;
+        if (line_len >= sizeof(line_buf)) line_len = sizeof(line_buf) - 1;
+        memcpy(line_buf, snap + start, line_len);
         line_buf[line_len] = '\0';
 
-        // 解析日志级别和启动时间戳
         char lvl = 0;
         uint32_t boot_ms = 0;
-        if (line_len >= 5 &&
-            (line_buf[0] == 'E' || line_buf[0] == 'W' || line_buf[0] == 'I' || line_buf[0] == 'D')) {
-            lvl = line_buf[0];
-            if (line_buf[1] == ' ' && line_buf[2] == '(') {
-                int ts_end = 3;
-                while (ts_end < line_len && line_buf[ts_end] != ')') ts_end++;
-                if (ts_end < line_len && line_buf[ts_end] == ')') {
-                    char ts_str[16] = {0};
-                    int ts_len = ts_end - 3;
-                    if (ts_len > 0 && ts_len < 16) {
-                        memcpy(ts_str, line_buf + 3, ts_len);
-                        boot_ms = parse_log_timestamp_ms(ts_str);
-                    }
-                }
-            }
-        }
+        size_t content_offset = 0;
+        log_ring_parse_line(line_buf, line_len, &lvl, &boot_ms, &content_offset);
 
-        // 级别过滤
+        // 级别过滤：过滤模式下无级别行（续行）不显示
         bool show_log = (strcmp(level_filter, "all") == 0);
         if (!show_log && lvl) {
             for (int j = 0; level_filter[j]; j++) {
@@ -1038,73 +946,17 @@ static esp_err_t handle_log_debug(httpd_req_t *req)
         }
         if (!show_log) continue;
 
-        // 格式化行HTML到临时缓冲区
-        char html[420];
-        int hpos = 0;
+        size_t hpos = log_ring_format_html_line(html, HTML_LINE_BUF_SIZE, line_buf, line_len,
+                                                has_wall_time, now_wall, now_log_ms);
+        if (hpos == 0) continue;
 
-        // <span class='X'>
-        if (lvl) {
-            html[hpos++] = '<'; html[hpos++] = 's'; html[hpos++] = 'p'; html[hpos++] = 'a';
-            html[hpos++] = 'n'; html[hpos++] = ' '; html[hpos++] = 'c'; html[hpos++] = 'l';
-            html[hpos++] = 'a'; html[hpos++] = 's'; html[hpos++] = 's'; html[hpos++] = '=';
-            html[hpos++] = '\''; html[hpos++] = lvl; html[hpos++] = '\''; html[hpos++] = '>';
-        }
-
-        // 时间戳 [YYYY-MM-DD HH:MM:SS]
-        // 按"当前墙钟 - 日志年龄"换算：uint32回绕减法使日志时钟49.7天回绕后仍正确，
-        // 且不受boot_wall建立后SNTP时钟与日志时钟漂移累积的影响
-        if (has_wall_time && boot_ms > 0 && lvl) {
-            uint32_t age_ms = now_log_ms - boot_ms;
-            time_t log_time = now_wall - (time_t)(age_ms / 1000);
-            struct tm tm_log;
-            localtime_r(&log_time, &tm_log);
-            hpos += snprintf(html + hpos, sizeof(html) - hpos,
-                "[%04d-%02d-%02d %02d:%02d:%02d] ",
-                tm_log.tm_year + 1900, tm_log.tm_mon + 1, tm_log.tm_mday,
-                tm_log.tm_hour, tm_log.tm_min, tm_log.tm_sec);
-        }
-
-        // 日志级别前缀 + 内容起始位置
-        int content_start = 0;
-        if (lvl && line_len >= 5) {
-            int paren_end = 2;
-            while (paren_end < line_len && line_buf[paren_end] != ')') paren_end++;
-            if (paren_end < line_len && paren_end + 3 < line_len) {
-                html[hpos++] = lvl;
-                html[hpos++] = ' ';
-                content_start = paren_end + 1;
-                if (content_start < line_len && line_buf[content_start] == ' ') content_start++;
-            }
-        }
-
-        // HTML转义输出日志内容
-        for (int k = content_start; k < line_len && hpos < (int)sizeof(html) - 10; k++) {
-            char ch = line_buf[k];
-            if (ch == '<') { memcpy(html + hpos, "&lt;", 4); hpos += 4; }
-            else if (ch == '>') { memcpy(html + hpos, "&gt;", 4); hpos += 4; }
-            else if (ch == '&') { memcpy(html + hpos, "&amp;", 5); hpos += 5; }
-            else html[hpos++] = ch;
-        }
-
-        // </span>\n
-        if (lvl) {
-            memcpy(html + hpos, "</span>\n", 8);
-            hpos += 8;
-        } else {
-            html[hpos++] = '\n';
-        }
-
-        // 流式发送逻辑：
-        // - 如果当前chunk装不下此行 → 先flush已有内容
-        // - 如果单行超过chunk容量 → 直接作为独立chunk发送
-        // - 否则 → 追加到chunk缓冲区
+        // 流式发送：装不下则flush；单行超过chunk则独立发送
         if (cpos + hpos > CHUNK_BUF_SIZE) {
             if (cpos > 0) {
                 httpd_resp_send_chunk(req, chunk, cpos);
                 cpos = 0;
             }
             if (hpos > CHUNK_BUF_SIZE) {
-                // 单行超大，直接发送
                 httpd_resp_send_chunk(req, html, hpos);
                 continue;
             }
@@ -1113,7 +965,6 @@ static esp_err_t handle_log_debug(httpd_req_t *req)
         cpos += hpos;
     }
 
-    // 发送剩余内容
     if (cpos > 0) {
         httpd_resp_send_chunk(req, chunk, cpos);
     }
@@ -1123,10 +974,11 @@ static esp_err_t handle_log_debug(httpd_req_t *req)
         "<script>(function(){var el=document.getElementById('logContent');"
         "if(el)el.scrollTop=el.scrollHeight})()</script>");
 
-    // 结束chunked响应
     httpd_resp_send_chunk(req, NULL, 0);
 
     free(chunk);
+    free(html);
+    free(snap);
     return ESP_OK;
 }
 
@@ -1205,11 +1057,36 @@ static esp_err_t handle_favicon(httpd_req_t *req)
     return ESP_OK;
 }
 
+static const char* fsm_phase_name(fsm_flush_phase_t phase)
+{
+    switch (phase) {
+        case FSM_FLUSH_PHASE_NONE: return "none";
+        case FSM_FLUSH_PHASE_VALVE_DELAY: return "valve_delay";
+        case FSM_FLUSH_PHASE_PUMP_DELAY: return "pump_delay";
+        case FSM_FLUSH_PHASE_RUNNING: return "running";
+        case FSM_FLUSH_PHASE_STOP_PUMP: return "stop_pump";
+        case FSM_FLUSH_PHASE_CLOSE_VALVE: return "close_valve";
+        case FSM_FLUSH_PHASE_RETURN_DELAY: return "return_delay";
+        default: return "unknown";
+    }
+}
+
 static esp_err_t handle_status(httpd_req_t *req)
 {
     httpd_resp_set_type(req, "application/json");
 
-    fsm_state_t state = fsm_get_state();
+    fsm_snapshot_t snap = {0};
+    if (fsm_get_snapshot(&snap) != ESP_OK) {
+        ESP_LOGW(TAG, "获取FSM快照失败，使用默认值");
+        snap.state = fsm_get_state();
+    }
+    fsm_state_t state = snap.state;
+    bool filter_mode = snap.filter_flush_mode;
+    const char *state_text = filter_mode ? "换芯冲洗" : fsm_get_state_name(state);
+    const char *mode_text = filter_mode ? "filter_flush" :
+                            (state == FSM_STATE_NORMAL_FLUSH ? "normal_flush" :
+                             state == FSM_STATE_PURE_FLUSH ? "pure_flush" : "none");
+
     fsm_runtime_data_t data = {0};
     if (fsm_get_runtime_data(&data) != ESP_OK) {
         ESP_LOGW(TAG, "获取运行数据超时，使用默认值");
@@ -1252,7 +1129,12 @@ static esp_err_t handle_status(httpd_req_t *req)
         return ESP_FAIL;
     }
 
-    cJSON_AddStringToObject(root, "state", fsm_get_state_name(state));
+    cJSON_AddStringToObject(root, "state", state_text);
+    cJSON_AddStringToObject(root, "stateCode", fsm_get_state_name(state));
+    cJSON_AddStringToObject(root, "mode", mode_text);
+    cJSON_AddStringToObject(root, "phase", fsm_phase_name(snap.phase));
+    cJSON_AddNumberToObject(root, "filterElapsed", snap.filter_flush_elapsed_sec);
+    cJSON_AddNumberToObject(root, "filterRemaining", snap.filter_flush_remaining_sec);
     cJSON_AddNumberToObject(root, "cycles", data.total_production_cycles);
     cJSON_AddNumberToObject(root, "flushes", data.total_flush_cycles);
     cJSON_AddNumberToObject(root, "prodTime", data.total_production_time_sec);
@@ -1262,7 +1144,9 @@ static esp_err_t handle_status(httpd_req_t *req)
     cJSON_AddNumberToObject(root, "tds_in", tds.inlet.valid ? tds.inlet.tds_value : 0.0);
     cJSON_AddNumberToObject(root, "tds_out", tds.outlet.valid ? tds.outlet.tds_value : 0.0);
     cJSON_AddNumberToObject(root, "rate", tds.both_valid ? tds.reduction_rate : 0.0);
-    cJSON_AddBoolToObject(root, "leak", gpio_driver_read_water_leak());
+    cJSON_AddBoolToObject(root, "leak", snap.water_leak);
+    cJSON_AddBoolToObject(root, "lowPressure", snap.low_pressure_present);
+    cJSON_AddBoolToObject(root, "tankNeedWater", snap.tank_need_water);
     cJSON_AddStringToObject(root, "sntpTime", sntp_time);
 
     // 滤芯数组
@@ -1370,25 +1254,51 @@ static esp_err_t handle_control(httpd_req_t *req)
     if (!action) { cJSON_Delete(root); httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Missing action"); return ESP_FAIL; }
 
     const char *a = action->valuestring;
-    if (strcmp(a, "start_production") == 0) fsm_manual_start_production();
-    else if (strcmp(a, "normal_flush") == 0) fsm_manual_normal_flush();
-    else if (strcmp(a, "pure_flush") == 0) fsm_manual_pure_flush();
-    else if (strcmp(a, "filter_flush") == 0) fsm_manual_filter_flush();
-    else if (strcmp(a, "reset") == 0) fsm_clear_stop();
-    else if (strcmp(a, "standby") == 0) fsm_manual_go_standby();
-    else if (strcmp(a, "shutdown") == 0) fsm_manual_shutdown();
+    esp_err_t cmd_err = ESP_OK;
+    if (strcmp(a, "start_production") == 0) cmd_err = fsm_manual_start_production();
+    else if (strcmp(a, "normal_flush") == 0) cmd_err = fsm_manual_normal_flush();
+    else if (strcmp(a, "pure_flush") == 0) cmd_err = fsm_manual_pure_flush();
+    else if (strcmp(a, "filter_flush") == 0) cmd_err = fsm_manual_filter_flush();
+    else if (strcmp(a, "reset") == 0) cmd_err = fsm_clear_stop();
+    else if (strcmp(a, "standby") == 0) cmd_err = fsm_manual_go_standby();
+    else if (strcmp(a, "shutdown") == 0) cmd_err = fsm_manual_shutdown();
     else if (strcmp(a, "reboot") == 0) {
-        ESP_LOGI(TAG, "用户请求重启设备");
+        ESP_LOGI(TAG, "用户请求重启设备：先结算并进入安全待机");
         cJSON_Delete(root);
+
+        esp_err_t prep = fsm_prepare_for_restart(2000);
+        if (prep != ESP_OK) {
+            char msg[128];
+            snprintf(msg, sizeof(msg),
+                     "{\"status\":\"error\",\"message\":\"重启准备失败(%s)，未重启\"}",
+                     esp_err_to_name(prep));
+            httpd_resp_set_status(req, "409 Conflict");
+            httpd_resp_set_type(req, "application/json");
+            httpd_resp_sendstr(req, msg);
+            return ESP_OK;
+        }
+
+        esp_err_t save_err = config_manager_save_all_dirty();
+        if (save_err != ESP_OK) {
+            char msg[160];
+            snprintf(msg, sizeof(msg),
+                     "{\"status\":\"error\",\"message\":\"保存失败(%s)，已取消重启并保持安全待机\"}",
+                     esp_err_to_name(save_err));
+            httpd_resp_set_status(req, "500 Internal Server Error");
+            httpd_resp_set_type(req, "application/json");
+            httpd_resp_sendstr(req, msg);
+            return ESP_OK;
+        }
+
         httpd_resp_set_type(req, "application/json");
         httpd_resp_sendstr(req, "{\"status\":\"重启中...\"}");
         vTaskDelay(pdMS_TO_TICKS(100));  // 等待HTTP响应完成
-        config_manager_save_all_dirty();  // 重启前保存脏数据（无脏零写入）
         esp_restart();
         return ESP_OK;  // 不会执行到这里
     }
     else {
         cJSON_Delete(root);
+        httpd_resp_set_status(req, "400 Bad Request");
         httpd_resp_set_type(req, "application/json");
         httpd_resp_sendstr(req, "{\"status\":\"error\",\"message\":\"未知操作\"}");
         return ESP_OK;
@@ -1396,6 +1306,18 @@ static esp_err_t handle_control(httpd_req_t *req)
 
     cJSON_Delete(root);
     httpd_resp_set_type(req, "application/json");
+
+    if (cmd_err != ESP_OK) {
+        char msg[128];
+        snprintf(msg, sizeof(msg),
+                 "{\"status\":\"error\",\"message\":\"操作被拒绝(%s): %s\"}",
+                 a, esp_err_to_name(cmd_err));
+        httpd_resp_set_status(req, cmd_err == ESP_ERR_TIMEOUT ?
+                              "503 Service Unavailable" : "409 Conflict");
+        httpd_resp_sendstr(req, msg);
+        return ESP_OK;
+    }
+
     httpd_resp_sendstr(req, "{\"status\":\"ok\"}");
     return ESP_OK;
 }
@@ -1491,7 +1413,13 @@ static esp_err_t handle_config_set(httpd_req_t *req)
     if (!root) { drain_http_body(req); httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid JSON"); return ESP_FAIL; }
 
     system_config_t cfg;
-    config_manager_get_config(&cfg);
+    if (config_manager_get_config(&cfg) != ESP_OK) {
+        cJSON_Delete(root);
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        httpd_resp_sendstr(req, "{\"status\":\"error\",\"message\":\"读取配置失败\"}");
+        return ESP_OK;
+    }
 
     cJSON *v;
     if ((v = cJSON_GetObjectItem(root, "normalFlushDur"))) cfg.normal_flush_duration_sec = v->valueint;
@@ -1527,7 +1455,21 @@ static esp_err_t handle_config_set(httpd_req_t *req)
         return ESP_OK;
     }
 
-    config_manager_set_config(&cfg);
+    // 继电器极性只允许在所有输出关闭时修改，避免运行中反转泵阀语义
+    if (cfg.relay_trigger_level != gpio_driver_get_relay_trigger_level()) {
+        bool inlet = false, waste = false, ret = false, pump = false;
+        gpio_driver_get_output_states(&inlet, &waste, &ret, &pump);
+        if (inlet || waste || ret || pump) {
+            cJSON_Delete(root);
+            httpd_resp_set_type(req, "application/json");
+            httpd_resp_set_status(req, "409 Conflict");
+            httpd_resp_sendstr(req,
+                "{\"status\":\"error\",\"message\":\"请先待机/停止后再修改继电器触发电平\"}");
+            return ESP_OK;
+        }
+    }
+
+    esp_err_t set_err = config_manager_set_config(&cfg);
 
     // 先应用配置到各模块，成功后再保存NVS（确保一致性）
     fsm_set_normal_flush_duration(cfg.normal_flush_duration_sec);
@@ -1540,15 +1482,24 @@ static esp_err_t handle_config_set(httpd_req_t *req)
                                  cfg.water_hammer_pump_stop_delay_ms,
                                  cfg.water_hammer_valve_close_delay_ms);
     fsm_set_runtime_save_interval(cfg.runtime_save_interval_min);
-    gpio_driver_set_relay_trigger_level(cfg.relay_trigger_level);
+    esp_err_t level_err = gpio_driver_set_relay_trigger_level(cfg.relay_trigger_level);
     tds_sensor_set_alarm_threshold(TDS_SENSOR_INLET, cfg.tds_inlet_threshold);
     tds_sensor_set_alarm_threshold(TDS_SENSOR_OUTLET, cfg.tds_outlet_threshold);
 
-    // 配置应用成功后，持久化到NVS
-    config_manager_save();
+    esp_err_t save_err = (set_err == ESP_OK) ? config_manager_save() : set_err;
+    if (level_err != ESP_OK && save_err == ESP_OK) save_err = level_err;
 
     cJSON_Delete(root);
     httpd_resp_set_type(req, "application/json");
+    if (save_err != ESP_OK) {
+        char msg[160];
+        snprintf(msg, sizeof(msg),
+                 "{\"status\":\"error\",\"message\":\"保存失败(%s)\"}",
+                 esp_err_to_name(save_err));
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        httpd_resp_sendstr(req, msg);
+        return ESP_OK;
+    }
     httpd_resp_sendstr(req, "{\"status\":\"ok\"}");
     return ESP_OK;
 }
@@ -1588,17 +1539,25 @@ static esp_err_t handle_hardware_config_set(httpd_req_t *req)
     if ((v = cJSON_GetObjectItem(root, "tankSize"))) cfg.tank_size = v->valueint;
     if ((v = cJSON_GetObjectItem(root, "wasteFlow"))) cfg.waste_valve_flow_cc = v->valueint;
 
-    config_manager_set_config(&cfg);
+    esp_err_t set_err = config_manager_set_config(&cfg);
 
     // 先应用硬件配置，成功后再保存NVS
     fsm_set_production_rate_by_membrane(cfg.ro_membrane_type);
     float waste_lph = cfg.waste_valve_flow_cc * 60.0f / 1000.0f;
     filter_mgr_set_waste_flow_lph(waste_lph);
 
-    config_manager_save();
+    esp_err_t save_err = (set_err == ESP_OK) ? config_manager_save() : set_err;
 
     cJSON_Delete(root);
     httpd_resp_set_type(req, "application/json");
+    if (save_err != ESP_OK) {
+        char msg[128];
+        snprintf(msg, sizeof(msg),
+                 "{\"status\":\"保存失败(%s)\"}", esp_err_to_name(save_err));
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        httpd_resp_sendstr(req, msg);
+        return ESP_OK;
+    }
     httpd_resp_sendstr(req, "{\"status\":\"已保存\"}");
     return ESP_OK;
 }
@@ -1928,21 +1887,28 @@ static esp_err_t tds_calibrate_handler(httpd_req_t *req)
         return ESP_OK;
     }
 
+    tds_calibration_t old_cal;
+    bool has_old_cal = (tds_sensor_get_calibration((tds_sensor_id_t)sensor_id, &old_cal) == ESP_OK);
     esp_err_t err = tds_sensor_calibrate((tds_sensor_id_t)sensor_id, cal_value);
 
-    // 校准成功后同步到config_manager持久化
+    // 校准成功后同步到config_manager持久化；保存失败则回滚运行时校准
     if (err == ESP_OK) {
         tds_calibration_t cal;
         if (tds_sensor_get_calibration((tds_sensor_id_t)sensor_id, &cal) == ESP_OK) {
-            // 校准数据有效性检查：scale必须在合理范围内(0.01~100)
-            // 防止测量值接近0导致scale异常大，或异常测量导致scale为负数
             if (cal.scale > 0.01f && cal.scale < 100.0f) {
                 system_config_t cfg;
                 config_manager_get_config(&cfg);
                 cfg.tds_calibration_offset[sensor_id] = cal.offset;
                 cfg.tds_calibration_scale[sensor_id] = cal.scale;
-                config_manager_set_config(&cfg);
-                config_manager_save();  // 立即写入Flash
+                esp_err_t set_err = config_manager_set_config(&cfg);
+                esp_err_t save_err = (set_err == ESP_OK) ? config_manager_save() : set_err;
+                if (save_err != ESP_OK) {
+                    ESP_LOGW(TAG, "校准参数保存失败: %s，回滚运行时校准", esp_err_to_name(save_err));
+                    if (has_old_cal) {
+                        tds_sensor_set_calibration((tds_sensor_id_t)sensor_id, &old_cal);
+                    }
+                    err = save_err;
+                }
             } else {
                 ESP_LOGW(TAG, "校准scale异常: %.4f，不保存（有效范围: 0.01~100）", cal.scale);
                 err = ESP_ERR_INVALID_STATE;
@@ -2046,10 +2012,19 @@ static esp_err_t handle_mqtt_config_set(httpd_req_t *req)
     }
 
     cJSON_Delete(root);
-    config_manager_set_config(&cfg);
-    config_manager_save();
+    esp_err_t set_err = config_manager_set_config(&cfg);
+    esp_err_t save_err = (set_err == ESP_OK) ? config_manager_save() : set_err;
 
     httpd_resp_set_type(req, "application/json");
+    if (save_err != ESP_OK) {
+        char msg[128];
+        snprintf(msg, sizeof(msg),
+                 "{\"status\":\"error\",\"message\":\"保存失败(%s)\"}",
+                 esp_err_to_name(save_err));
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        httpd_resp_sendstr(req, msg);
+        return ESP_OK;
+    }
     httpd_resp_sendstr(req, "{\"status\":\"已保存\"}");
     return ESP_OK;
 }
@@ -2296,11 +2271,33 @@ done_receiving:
         goto cleanup;
     }
 
-    // 5. 发送成功响应
+    // 5. 计划重启前先结算进入安全待机并保存；失败则不重启
+    esp_err_t prep = fsm_prepare_for_restart(2000);
+    if (prep != ESP_OK) {
+        ota_update_cancel_pending_boot();
+        char err_buf[160];
+        snprintf(err_buf, sizeof(err_buf),
+                 "OTA镜像已就绪，但重启准备失败(%s)，未重启", esp_err_to_name(prep));
+        send_json_error(req, 500, err_buf);
+        goto cleanup;
+    }
+
+    esp_err_t save_err = config_manager_save_all_dirty();
+    if (save_err != ESP_OK) {
+        ota_update_cancel_pending_boot();
+        char err_buf[180];
+        snprintf(err_buf, sizeof(err_buf),
+                 "OTA镜像已就绪，但运行数据保存失败(%s)，已取消重启并保持安全待机",
+                 esp_err_to_name(save_err));
+        send_json_error(req, 500, err_buf);
+        goto cleanup;
+    }
+
+    // 6. 发送成功响应
     httpd_resp_set_type(req, "application/json");
     httpd_resp_sendstr(req, "{\"status\":\"ok\",\"message\":\"固件升级成功，系统正在重启\"}");
 
-    // 6. 释放资源后重启（必须在响应发送完成后释放锁和缓冲区）
+    // 7. 释放资源后重启（必须在响应发送完成后释放锁和缓冲区）
     result = ESP_OK;
     goto cleanup_restart;
 
@@ -2324,7 +2321,6 @@ cleanup_restart:
     s_ota_session_active = false;
     taskEXIT_CRITICAL(&s_ota_spinlock);
     vTaskDelay(pdMS_TO_TICKS(500));
-    config_manager_save_all_dirty();  // OTA重启前保存脏数据（无脏零写入）
     esp_restart();
     return result;  // 不可达，保留以消除编译器警告
 }
@@ -2505,8 +2501,20 @@ static esp_err_t ota_factory_handler(httpd_req_t *req)
 
     esp_err_t err = ota_update_revert_to_factory();
     if (err == ESP_OK) {
-        // 成功设置，即将重启，返回响应
+        esp_err_t prep = fsm_prepare_for_restart(2000);
+        esp_err_t save_err = (prep == ESP_OK) ? config_manager_save_all_dirty() : prep;
+        if (save_err != ESP_OK) {
+            ota_update_cancel_pending_boot();
+            char resp[180];
+            snprintf(resp, sizeof(resp),
+                     "{\"status\":\"error\",\"message\":\"保存失败(%s)，已取消重启并保持安全待机\"}",
+                     esp_err_to_name(save_err));
+            httpd_resp_sendstr(req, resp);
+            return ESP_OK;
+        }
         httpd_resp_sendstr(req, "{\"status\":\"success\",\"message\":\"已设置启动分区为factory，设备将重启\"}");
+        vTaskDelay(pdMS_TO_TICKS(500));
+        esp_restart();
         return ESP_OK;
     } else if (err == ESP_ERR_NOT_FOUND) {
         httpd_resp_sendstr(req, "{\"status\":\"error\",\"message\":\"未找到factory分区\"}");
@@ -2534,7 +2542,20 @@ static esp_err_t ota_rollback_handler(httpd_req_t *req)
 
     esp_err_t err = ota_update_rollback();
     if (err == ESP_OK) {
+        esp_err_t prep = fsm_prepare_for_restart(2000);
+        esp_err_t save_err = (prep == ESP_OK) ? config_manager_save_all_dirty() : prep;
+        if (save_err != ESP_OK) {
+            ota_update_cancel_pending_boot();
+            char resp[180];
+            snprintf(resp, sizeof(resp),
+                     "{\"status\":\"error\",\"message\":\"保存失败(%s)，已取消重启并保持安全待机\"}",
+                     esp_err_to_name(save_err));
+            httpd_resp_sendstr(req, resp);
+            return ESP_OK;
+        }
         httpd_resp_sendstr(req, "{\"status\":\"success\",\"message\":\"已设置回滚分区，设备将重启\"}");
+        vTaskDelay(pdMS_TO_TICKS(500));
+        esp_restart();
         return ESP_OK;
     } else if (err == ESP_ERR_NOT_FOUND) {
         httpd_resp_sendstr(req, "{\"status\":\"error\",\"message\":\"未找到可回滚的OTA分区\"}");

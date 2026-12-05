@@ -483,15 +483,8 @@ esp_err_t ota_update_revert_to_factory(void)
         return err;
     }
 
-    ESP_LOGI(TAG, "已设置启动分区为factory，即将重启...");
-    // 延迟重启，确保HTTP响应和日志完全发送（Web服务器响应可能需要缓冲）
-    // 增加到1500ms以适应网络延迟和缓冲刷新
-    vTaskDelay(pdMS_TO_TICKS(1500));
-    config_manager_save_all_dirty();  // 重启前保存脏数据（无脏零写入）
-    ESP_LOGI(TAG, "执行重启...");
-    esp_restart();
-
-    return ESP_OK;  // 不可达，但保持函数完整性
+    ESP_LOGI(TAG, "已设置启动分区为factory，由调用方完成安全保存后重启");
+    return ESP_OK;
 }
 
 /**
@@ -541,12 +534,24 @@ esp_err_t ota_update_rollback(void)
         return err;
     }
 
-    ESP_LOGI(TAG, "已设置启动分区为 %s，即将重启...", target->label);
-    vTaskDelay(pdMS_TO_TICKS(500));
-    config_manager_save_all_dirty();  // 回滚重启前保存脏数据（无脏零写入）
-    esp_restart();
-
+    ESP_LOGI(TAG, "已设置启动分区为 %s，由调用方完成安全保存后重启", target->label);
     return ESP_OK;
+}
+
+esp_err_t ota_update_cancel_pending_boot(void)
+{
+    // 保存失败时撤销启动分区切换，避免下次意外重启仍应用未准备好的固件
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    if (!running) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_err_t err = esp_ota_set_boot_partition(running);
+    if (err == ESP_OK) {
+        ESP_LOGW(TAG, "已取消待应用的启动分区，继续运行当前固件");
+    } else {
+        ESP_LOGE(TAG, "撤销启动分区失败: %s", esp_err_to_name(err));
+    }
+    return err;
 }
 
 esp_err_t ota_update_preview(const uint8_t *data, size_t len,

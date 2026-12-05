@@ -25,10 +25,12 @@ extern "C" {
 esp_err_t gpio_driver_init_inputs(void);
 
 /**
- * @brief 初始化所有输出GPIO引脚
+ * @brief 初始化所有输出GPIO引脚（先按保存的触发电平写安全电平，再启用输出方向）
+ * @param relay_trigger_level 0=低电平触发，1=高电平触发
  * @return ESP_OK 成功，其他值失败
+ * @note 必须在上电早期调用；先写关闭电平再配置输出方向，避免高触发继电器误动作。
  */
-esp_err_t gpio_driver_init_outputs(void);
+esp_err_t gpio_driver_init_outputs(uint8_t relay_trigger_level);
 
 /**
  * @brief 初始化LED GPIO引脚

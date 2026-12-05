@@ -191,14 +191,11 @@ bool config_manager_periodic_save_all(uint32_t min_interval_sec);
 
 /**
  * @brief 保存所有模块的脏数据（计划重启前调用）
- * @note 全链路脏标志门控，无数据变化时不产生任何NVS写入：
- *       FSM运行统计(值变才标config脏)→config(config_dirty)
- *       →filter(save_needed)→history(history_dirty/daily_stats_dirty)
- *       用于网页重启/OTA成功/恢复factory/回滚等计划重启路径，
- *       防止重启发生在保存间隔中途时丢失未到期数据（如漏水/停机记录）。
- *       非常规写入源：仅在重启事件且确有脏数据时落盘一次，不增加周期磨损
+ * @note 不再反向调用FSM；调用前必须先执行fsm_prepare_for_restart()完成结算与统计同步。
+ *       聚合config/filter/history的真实保存结果；NVS相同值自动跳过，无脏时基本零写入。
+ * @return ESP_OK 全部保存成功；其他=至少一个模块失败，调用方不得重启
  */
-void config_manager_save_all_dirty(void);
+esp_err_t config_manager_save_all_dirty(void);
 
 // ==================== NVS维护 ====================
 
@@ -257,7 +254,7 @@ bool config_manager_has_mqtt_config(void);
  * @param prod_time_sec 总制水时间（秒）
  * @param flush_time_sec 总冲洗时间（秒）
  */
-void config_manager_sync_fsm_stats(uint32_t prod_cycles, uint32_t flush_cycles,
+esp_err_t config_manager_sync_fsm_stats(uint32_t prod_cycles, uint32_t flush_cycles,
                                    uint64_t prod_time_sec, uint64_t flush_time_sec);
 
 /**

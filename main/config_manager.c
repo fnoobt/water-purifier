@@ -347,10 +347,14 @@ static struct {
     bool config_dirty;
     system_config_t config;
     SemaphoreHandle_t mutex;  // 保护config和dirty标志的并发访问
+    uint32_t change_generation;  // 每次RAM配置实际变化递增
+    uint32_t saved_generation;   // 最近一次成功写入NVS的快照代次
 } ctx = {
     .initialized = false,
     .config_dirty = false,
     .mutex = NULL,
+    .change_generation = 0,
+    .saved_generation = 0,
 };
 
 // ==================== 初始化 ====================
@@ -647,6 +651,7 @@ esp_err_t config_manager_save(void)
         return ESP_OK;  // 无变化，跳过保存
     }
     memcpy(&config_copy, &ctx.config, sizeof(system_config_t));
+    uint32_t snapshot_gen = ctx.change_generation;
     xSemaphoreGive(ctx.mutex);
 
     nvs_handle_t handle;
@@ -745,17 +750,20 @@ esp_err_t config_manager_save(void)
         ESP_LOGE(TAG, "配置NVS写入失败: %s（脏标志保留，将重试）", esp_err_to_name(set_err));
     }
 
-    // 使用mutex保护脏标志清除（确保一致性）
+    // 使用generation判断保存期间是否有新修改：只有代次未变才能清除脏标志
     if (err == ESP_OK) {
         if (ctx.mutex && xSemaphoreTake(ctx.mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-            ctx.config_dirty = false;
+            if (ctx.change_generation == snapshot_gen) {
+                ctx.config_dirty = false;
+                ctx.saved_generation = snapshot_gen;
+                ESP_LOGI(TAG, "配置已保存");
+            } else {
+                // 保存快照后又有新修改：保留脏标志，下期间隔点重试
+                ESP_LOGW(TAG, "配置保存期间有新修改，保留脏标志等待下次保存");
+            }
             xSemaphoreGive(ctx.mutex);
-            ESP_LOGI(TAG, "配置已保存");
         } else {
-            /* mutex获取失败，保持dirty标志为true，下次保存时会再次尝试
-             * 这样避免了竞态：如果另一个任务正在设置dirty，强制清除会丢失更新 */
             ESP_LOGW(TAG, "保存成功但mutex获取失败(清除dirty)，保持脏标志以便下次保存");
-            // 不清除dirty标志，下次save会重新保存
         }
     }
     return err;
@@ -839,10 +847,18 @@ esp_err_t config_manager_set_config(const system_config_t *config)
 
     // 使用mutex保护配置更新
     if (ctx.mutex && xSemaphoreTake(ctx.mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        // 合入用户配置，但保留FSM运行统计，防止Web旧快照回滚并发更新的统计
+        system_config_t merged = *config;
+        merged.fsm_prod_cycles = ctx.config.fsm_prod_cycles;
+        merged.fsm_flush_cycles = ctx.config.fsm_flush_cycles;
+        merged.fsm_prod_time_sec = ctx.config.fsm_prod_time_sec;
+        merged.fsm_flush_time_sec = ctx.config.fsm_flush_time_sec;
+
         // 使用逐字段比较，避免padding问题
-        if (!config_equal(&ctx.config, config)) {
-            memcpy(&ctx.config, config, sizeof(system_config_t));
+        if (!config_equal(&ctx.config, &merged)) {
+            memcpy(&ctx.config, &merged, sizeof(system_config_t));
             ctx.config_dirty = true;
+            ctx.change_generation++;
         }
         xSemaphoreGive(ctx.mutex);
         return ESP_OK;
@@ -877,21 +893,24 @@ esp_err_t config_manager_get_string(const char *key, char *value, size_t value_s
 static void update_config_from_key(const char *key, const char *value, bool *changed)
 {
     *changed = false;
-#define UPDATE_STR_FIELD(fld) do { \
-    if (strcmp(key, #fld) == 0 && strcmp(ctx.config.fld, value) != 0) { \
+    /* 同时接受NVS键名（wifi_pass/mqtt_user/...）和结构体字段名，
+     * 避免即时写入使用的键与RAM字段映射不一致导致旧值回写。 */
+#define UPDATE_STR_FIELD(fld, nvs_key) do { \
+    if ((strcmp(key, #fld) == 0 || strcmp(key, nvs_key) == 0) && \
+        strcmp(ctx.config.fld, value) != 0) { \
         strlcpy(ctx.config.fld, value, sizeof(ctx.config.fld)); \
         *changed = true; \
     } \
 } while (0)
 
-    UPDATE_STR_FIELD(wifi_ssid);
-    UPDATE_STR_FIELD(wifi_password);
-    UPDATE_STR_FIELD(mqtt_broker);
-    UPDATE_STR_FIELD(mqtt_username);
-    UPDATE_STR_FIELD(mqtt_password);
-    UPDATE_STR_FIELD(mqtt_topic_prefix);
-    UPDATE_STR_FIELD(web_username);
-    UPDATE_STR_FIELD(web_password);
+    UPDATE_STR_FIELD(wifi_ssid, "wifi_ssid");
+    UPDATE_STR_FIELD(wifi_password, "wifi_pass");
+    UPDATE_STR_FIELD(mqtt_broker, "mqtt_broker");
+    UPDATE_STR_FIELD(mqtt_username, "mqtt_user");
+    UPDATE_STR_FIELD(mqtt_password, "mqtt_pass");
+    UPDATE_STR_FIELD(mqtt_topic_prefix, "mqtt_topic");
+    UPDATE_STR_FIELD(web_username, "web_user");
+    UPDATE_STR_FIELD(web_password, "web_pass");
 
 #undef UPDATE_STR_FIELD
 }
@@ -902,72 +921,23 @@ esp_err_t config_manager_set_string(const char *key, const char *value)
         return ESP_ERR_INVALID_ARG;
     }
 
-    // 输入长度校验：NVS单条目限制约4000字节，配置字符串通常不超过128字节
     size_t value_len = strlen(value);
     if (value_len > 256) {
         ESP_LOGW(TAG, "set_string(%s): 值过长(%zu字节)，拒绝写入", key, value_len);
         return ESP_ERR_INVALID_ARG;
     }
 
-    // 获取mutex后完成全部操作：比较→NVS写入→内存更新，保证一致性
     if (!ctx.mutex || xSemaphoreTake(ctx.mutex, pdMS_TO_TICKS(200)) != pdTRUE) {
         ESP_LOGE(TAG, "set_string(%s): mutex获取失败，拒绝操作", key);
         return ESP_ERR_TIMEOUT;
     }
 
-    // 检查NVS中现有值，避免不必要的写入
-    esp_err_t err;
-    bool value_changed = true;
-    {
-        nvs_handle_t chk_handle;
-        if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &chk_handle) == ESP_OK) {
-            size_t cur_len = 0;
-            if (nvs_get_str(chk_handle, key, NULL, &cur_len) == ESP_OK && cur_len > 0 && cur_len <= 512) {
-                char *cur_val = malloc(cur_len);
-                if (cur_val) {
-                    if (nvs_get_str(chk_handle, key, cur_val, &cur_len) == ESP_OK && strcmp(cur_val, value) == 0) {
-                        value_changed = false;
-                    }
-                    free(cur_val);
-                }
-            }
-            nvs_close(chk_handle);
-        }
-    }
-
-    if (!value_changed) {
-        // 值未变化，同步内存（确保一致）并返回
-        bool mem_changed = false;
-        update_config_from_key(key, value, &mem_changed);
-        xSemaphoreGive(ctx.mutex);
-        return ESP_OK;
-    }
-
-    // NVS写入
-    nvs_handle_t handle;
-    err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
-    if (err != ESP_OK) {
-        xSemaphoreGive(ctx.mutex);
-        return err;
-    }
-    err = nvs_set_str(handle, key, value);
-    if (err == ESP_OK) {
-        err = nvs_commit(handle);
-    }
-    nvs_close(handle);
-
-    if (err != ESP_OK) {
-        // NVS写入失败，不更新内存，保持一致
-        xSemaphoreGive(ctx.mutex);
-        ESP_LOGW(TAG, "set_string(%s): NVS写入失败(%s)，内存未更新", key, esp_err_to_name(err));
-        return err;
-    }
-
-    // NVS写入成功，更新内存配置
+    // 单写入协议：generic setter只更新RAM并标脏，由调用方统一调用config_manager_save()
     bool mem_changed = false;
     update_config_from_key(key, value, &mem_changed);
     if (mem_changed) {
-        ctx.config_dirty = false;  // NVS已是最新，清除脏标志
+        ctx.config_dirty = true;
+        ctx.change_generation++;
     }
     xSemaphoreGive(ctx.mutex);
     return ESP_OK;
@@ -1000,43 +970,45 @@ esp_err_t config_manager_get_int(const char *key, int *value)
 static void update_config_int_from_key(const char *key, int value, bool *changed)
 {
     *changed = false;
-#define UPDATE_U8_FIELD(fld) do { \
-    if (strcmp(key, #fld) == 0 && ctx.config.fld != (uint8_t)value) { \
+#define KEY_MATCH(fld, nvs_key) (strcmp(key, #fld) == 0 || strcmp(key, nvs_key) == 0)
+#define UPDATE_U8_FIELD(fld, nvs_key) do { \
+    if (KEY_MATCH(fld, nvs_key) && ctx.config.fld != (uint8_t)value) { \
         ctx.config.fld = (uint8_t)value; \
         *changed = true; \
     } \
 } while (0)
-#define UPDATE_U32_FIELD(fld) do { \
-    if (strcmp(key, #fld) == 0 && ctx.config.fld != (uint32_t)value) { \
+#define UPDATE_U32_FIELD(fld, nvs_key) do { \
+    if (KEY_MATCH(fld, nvs_key) && ctx.config.fld != (uint32_t)value) { \
         ctx.config.fld = (uint32_t)value; \
         *changed = true; \
     } \
 } while (0)
-#define UPDATE_U16_FIELD(fld) do { \
-    if (strcmp(key, #fld) == 0 && ctx.config.fld != (uint16_t)value) { \
+#define UPDATE_U16_FIELD(fld, nvs_key) do { \
+    if (KEY_MATCH(fld, nvs_key) && ctx.config.fld != (uint16_t)value) { \
         ctx.config.fld = (uint16_t)value; \
         *changed = true; \
     } \
 } while (0)
 
-    UPDATE_U8_FIELD(ro_membrane_type);
-    UPDATE_U8_FIELD(pump_type);
-    UPDATE_U8_FIELD(tank_size);
-    UPDATE_U16_FIELD(waste_valve_flow_cc);
-    UPDATE_U32_FIELD(production_timeout_sec);
-    UPDATE_U32_FIELD(leak_confirm_time_sec);
-    UPDATE_U32_FIELD(tank_confirm_time_sec);
-    UPDATE_U32_FIELD(normal_flush_duration_sec);
-    UPDATE_U32_FIELD(pure_flush_duration_sec);
-    UPDATE_U32_FIELD(filter_flush_duration_sec);
-    UPDATE_U32_FIELD(short_prod_threshold_sec);
-    UPDATE_U32_FIELD(water_hammer_valve_open_delay_ms);
-    UPDATE_U32_FIELD(water_hammer_pump_stop_delay_ms);
-    UPDATE_U32_FIELD(water_hammer_valve_close_delay_ms);
-    UPDATE_U8_FIELD(relay_trigger_level);
-    UPDATE_U16_FIELD(runtime_save_interval_min);
-    UPDATE_U16_FIELD(web_port);
+    UPDATE_U8_FIELD(ro_membrane_type, "ro_mem");
+    UPDATE_U8_FIELD(pump_type, "pump");
+    UPDATE_U8_FIELD(tank_size, "tank");
+    UPDATE_U16_FIELD(waste_valve_flow_cc, "wv_flow");
+    UPDATE_U32_FIELD(production_timeout_sec, "prod_timeout");
+    UPDATE_U32_FIELD(leak_confirm_time_sec, "leak_confirm");
+    UPDATE_U32_FIELD(tank_confirm_time_sec, "tank_confirm");
+    UPDATE_U32_FIELD(normal_flush_duration_sec, "nflush_dur");
+    UPDATE_U32_FIELD(pure_flush_duration_sec, "pflush_dur");
+    UPDATE_U32_FIELD(filter_flush_duration_sec, "fflush_dur");
+    UPDATE_U32_FIELD(short_prod_threshold_sec, "short_prod");
+    UPDATE_U32_FIELD(water_hammer_valve_open_delay_ms, "wh_vopn");
+    UPDATE_U32_FIELD(water_hammer_pump_stop_delay_ms, "wh_pstp");
+    UPDATE_U32_FIELD(water_hammer_valve_close_delay_ms, "wh_vcls");
+    UPDATE_U8_FIELD(relay_trigger_level, "relay_lvl");
+    UPDATE_U16_FIELD(runtime_save_interval_min, "save_intv");
+    UPDATE_U16_FIELD(web_port, "web_port");
 
+#undef KEY_MATCH
 #undef UPDATE_U8_FIELD
 #undef UPDATE_U32_FIELD
 #undef UPDATE_U16_FIELD
@@ -1073,47 +1045,17 @@ esp_err_t config_manager_set_int(const char *key, int value)
         return ESP_ERR_INVALID_ARG;
     }
 
-    // 获取mutex后完成全部操作：比较→NVS写入→内存更新
     if (!ctx.mutex || xSemaphoreTake(ctx.mutex, pdMS_TO_TICKS(200)) != pdTRUE) {
         ESP_LOGE(TAG, "set_int(%s): mutex获取失败，拒绝操作", key);
         return ESP_ERR_TIMEOUT;
     }
 
-    // 检查现有值，避免不必要的写入
-    nvs_handle_t handle;
-    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
-    if (err != ESP_OK) {
-        xSemaphoreGive(ctx.mutex);
-        return err;
-    }
-
-    int32_t cur_val;
-    if (nvs_get_i32(handle, key, &cur_val) == ESP_OK && cur_val == value) {
-        // 值未变化，同步内存并返回
-        bool mem_changed = false;
-        update_config_int_from_key(key, value, &mem_changed);
-        nvs_close(handle);
-        xSemaphoreGive(ctx.mutex);
-        return ESP_OK;
-    }
-
-    err = nvs_set_i32(handle, key, value);
-    if (err == ESP_OK) {
-        err = nvs_commit(handle);
-    }
-    nvs_close(handle);
-
-    if (err != ESP_OK) {
-        xSemaphoreGive(ctx.mutex);
-        ESP_LOGW(TAG, "set_int(%s): NVS写入失败(%s)，内存未更新", key, esp_err_to_name(err));
-        return err;
-    }
-
-    // NVS写入成功，更新内存配置
+    // 单写入协议：只更新RAM并标脏，由调用方统一走config_manager_save()
     bool mem_changed = false;
     update_config_int_from_key(key, value, &mem_changed);
     if (mem_changed) {
-        ctx.config_dirty = false;
+        ctx.config_dirty = true;
+        ctx.change_generation++;
     }
     xSemaphoreGive(ctx.mutex);
     return ESP_OK;
@@ -1146,15 +1088,15 @@ esp_err_t config_manager_get_bool(const char *key, bool *value)
 static void update_config_bool_from_key(const char *key, bool value, bool *changed)
 {
     *changed = false;
-#define UPDATE_BOOL_FIELD(fld) do { \
-    if (strcmp(key, #fld) == 0 && ctx.config.fld != value) { \
+#define UPDATE_BOOL_FIELD(fld, nvs_key) do { \
+    if ((strcmp(key, #fld) == 0 || strcmp(key, nvs_key) == 0) && ctx.config.fld != value) { \
         ctx.config.fld = value; \
         *changed = true; \
     } \
 } while (0)
 
-    UPDATE_BOOL_FIELD(mqtt_enabled);
-    UPDATE_BOOL_FIELD(web_auth_enabled);
+    UPDATE_BOOL_FIELD(mqtt_enabled, "mqtt_en");
+    UPDATE_BOOL_FIELD(web_auth_enabled, "web_auth");
 
 #undef UPDATE_BOOL_FIELD
 }
@@ -1165,53 +1107,17 @@ esp_err_t config_manager_set_bool(const char *key, bool value)
         return ESP_ERR_INVALID_ARG;
     }
 
-    // 获取mutex后完成全部操作：比较→NVS写入→内存更新
     if (!ctx.mutex || xSemaphoreTake(ctx.mutex, pdMS_TO_TICKS(200)) != pdTRUE) {
         ESP_LOGE(TAG, "set_bool(%s): mutex获取失败，拒绝操作", key);
         return ESP_ERR_TIMEOUT;
     }
 
-    // 先检查NVS中现有值，避免不必要的写入
-    esp_err_t err;
-    {
-        nvs_handle_t chk_handle;
-        if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &chk_handle) == ESP_OK) {
-            uint8_t cur_val;
-            if (nvs_get_u8(chk_handle, key, &cur_val) == ESP_OK && cur_val == (uint8_t)value) {
-                bool mem_changed = false;
-                update_config_bool_from_key(key, value, &mem_changed);
-                nvs_close(chk_handle);
-                xSemaphoreGive(ctx.mutex);
-                return ESP_OK;  // 值未变化
-            }
-            nvs_close(chk_handle);
-        }
-    }
-
-    // 写入NVS
-    nvs_handle_t handle;
-    err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
-    if (err != ESP_OK) {
-        xSemaphoreGive(ctx.mutex);
-        return err;
-    }
-    err = nvs_set_u8(handle, key, (uint8_t)value);
-    if (err == ESP_OK) {
-        err = nvs_commit(handle);
-    }
-    nvs_close(handle);
-
-    if (err != ESP_OK) {
-        xSemaphoreGive(ctx.mutex);
-        ESP_LOGW(TAG, "set_bool(%s): NVS写入失败(%s)，内存未更新", key, esp_err_to_name(err));
-        return err;
-    }
-
-    // NVS写入成功，更新内存配置
+    // 单写入协议：只更新RAM并标脏，由调用方统一走config_manager_save()
     bool mem_changed = false;
     update_config_bool_from_key(key, value, &mem_changed);
     if (mem_changed) {
-        ctx.config_dirty = false;
+        ctx.config_dirty = true;
+        ctx.change_generation++;
     }
     xSemaphoreGive(ctx.mutex);
     return ESP_OK;
@@ -1410,12 +1316,37 @@ bool config_manager_periodic_save_all(uint32_t min_interval_sec)
     return did_save;
 }
 
-void config_manager_save_all_dirty(void)
+esp_err_t config_manager_save_all_dirty(void)
 {
-    // 同步FSM运行统计到config内存副本（sync_fsm_stats内部比较值，变化才标脏）
-    fsm_force_save_runtime();
-    // 0=立即保存；config/filter/history各模块内部均按脏标志门控，无脏零写入
-    config_manager_periodic_save_all(0);
+    esp_err_t first_err = ESP_OK;
+    esp_err_t e;
+
+    // 注意：FSM统计已由fsm_prepare_for_restart在FSM任务上下文结算并同步。
+    e = config_manager_save();
+    if (e != ESP_OK && first_err == ESP_OK) first_err = e;
+
+    e = filter_mgr_force_save();  // 包含所有mL余量，保持精度
+    if (e != ESP_OK && first_err == ESP_OK) first_err = e;
+
+    e = history_logger_force_save();
+    if (e != ESP_OK && first_err == ESP_OK) first_err = e;
+
+    // 保存成功后若仍有并发配置修改（generation变化），视为检查点不稳定
+    bool still_dirty = false;
+    if (ctx.mutex && xSemaphoreTake(ctx.mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        still_dirty = ctx.config_dirty;
+        xSemaphoreGive(ctx.mutex);
+    }
+    if (still_dirty && first_err == ESP_OK) {
+        first_err = ESP_ERR_INVALID_STATE;  // 保存期间有新修改，检查点不稳定
+    }
+
+    if (first_err == ESP_OK) {
+        ESP_LOGI(TAG, "计划重启前保存完成");
+    } else {
+        ESP_LOGE(TAG, "计划重启前保存失败: %s（已取消重启）", esp_err_to_name(first_err));
+    }
+    return first_err;
 }
 
 // ==================== NVS维护 ====================
@@ -1542,11 +1473,20 @@ esp_err_t config_manager_compact_nvs(void)
         return err;
     }
 
-    // 2. 停止WiFi（防止驱动在擦除期间写NVS；WiFi状态回调会联动停止MQTT）
+    // 2. FSM进入安全待机并结算统计，暂停自动制水/冲洗，避免擦除期间其他写者
+    ESP_LOGW(TAG, "暂停FSM自动控制...");
+    err = fsm_prepare_for_restart(3000);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "FSM维护准备失败: %s，中止整理（分区未动）", esp_err_to_name(err));
+        free(stats_backup);
+        return err;
+    }
+
+    // 3. 停止WiFi（防止驱动在擦除期间写NVS；WiFi状态回调会联动停止MQTT）
     ESP_LOGW(TAG, "停止WiFi...");
     wifi_manager_stop();
 
-    // 3. 擦除并重新初始化NVS分区
+    // 4. 擦除并重新初始化NVS分区
     ESP_LOGW(TAG, "擦除NVS分区...");
     err = nvs_flash_erase();
     if (err != ESP_OK) {
@@ -1564,21 +1504,21 @@ esp_err_t config_manager_compact_nvs(void)
         esp_restart();
     }
 
-    // 4. 从RAM重写所有模块数据（全部强制写入，忽略脏标志）
-    // FSM统计先同步到config_manager内存，再随配置一起写入
-    fsm_force_save_runtime();
+    // 5. 从RAM重写所有模块数据（FSM统计已在维护准备时同步）
     esp_err_t err_cfg = config_manager_force_save();
     esp_err_t err_filter = filter_mgr_force_save();
-    // 先恢复历史每日统计，再由force_save用RAM中最新的今日数据覆盖
     esp_err_t err_restore = history_logger_restore_daily_stats(stats_backup, stats_backup_count);
     esp_err_t err_history = history_logger_force_save();
     free(stats_backup);
 
     if (err_cfg != ESP_OK || err_filter != ESP_OK || err_restore != ESP_OK || err_history != ESP_OK) {
-        ESP_LOGE(TAG, "NVS整理部分数据重写失败: cfg=%s, filter=%s, restore=%s, history=%s",
+        ESP_LOGE(TAG, "NVS整理部分数据重写失败: cfg=%s, filter=%s, restore=%s, history=%s；"
+                 "保持安全待机，不自动重启",
                  esp_err_to_name(err_cfg), esp_err_to_name(err_filter),
                  esp_err_to_name(err_restore), esp_err_to_name(err_history));
-        // 继续重启：大部分数据已写入，重启后周期保存会补齐剩余部分
+        return (err_cfg != ESP_OK) ? err_cfg :
+               (err_filter != ESP_OK) ? err_filter :
+               (err_restore != ESP_OK) ? err_restore : err_history;
     }
 
     // 整理后快照（此时WiFi已停，日志重启后可见）
@@ -1630,27 +1570,30 @@ void config_manager_print_config(void)
 
 // ==================== FSM运行统计同步 ====================
 
-void config_manager_sync_fsm_stats(uint32_t prod_cycles, uint32_t flush_cycles,
+esp_err_t config_manager_sync_fsm_stats(uint32_t prod_cycles, uint32_t flush_cycles,
                                    uint64_t prod_time_sec, uint64_t flush_time_sec)
 {
-    if (ctx.mutex && xSemaphoreTake(ctx.mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-        // 仅在数据变化时更新并设置脏标志（避免无意义写入）
-        if (ctx.config.fsm_prod_cycles != prod_cycles ||
-            ctx.config.fsm_flush_cycles != flush_cycles ||
-            ctx.config.fsm_prod_time_sec != prod_time_sec ||
-            ctx.config.fsm_flush_time_sec != flush_time_sec) {
-            ctx.config.fsm_prod_cycles = prod_cycles;
-            ctx.config.fsm_flush_cycles = flush_cycles;
-            ctx.config.fsm_prod_time_sec = prod_time_sec;
-            ctx.config.fsm_flush_time_sec = flush_time_sec;
-            ctx.config_dirty = true;
-            ESP_LOGD(TAG, "FSM统计已更新: 制水%lu周期, 冲洗%lu周期, 制水%llu秒",
-                     prod_cycles, flush_cycles, prod_time_sec);
-        }
-        xSemaphoreGive(ctx.mutex);
-    } else {
+    if (!ctx.mutex || xSemaphoreTake(ctx.mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
         ESP_LOGW(TAG, "sync_fsm_stats: mutex获取超时");
+        return ESP_ERR_TIMEOUT;
     }
+
+    // 仅在数据变化时更新并设置脏标志（避免无意义写入）
+    if (ctx.config.fsm_prod_cycles != prod_cycles ||
+        ctx.config.fsm_flush_cycles != flush_cycles ||
+        ctx.config.fsm_prod_time_sec != prod_time_sec ||
+        ctx.config.fsm_flush_time_sec != flush_time_sec) {
+        ctx.config.fsm_prod_cycles = prod_cycles;
+        ctx.config.fsm_flush_cycles = flush_cycles;
+        ctx.config.fsm_prod_time_sec = prod_time_sec;
+        ctx.config.fsm_flush_time_sec = flush_time_sec;
+        ctx.config_dirty = true;
+        ctx.change_generation++;
+        ESP_LOGD(TAG, "FSM统计已更新: 制水%lu周期, 冲洗%lu周期, 制水%llu秒",
+                 prod_cycles, flush_cycles, prod_time_sec);
+    }
+    xSemaphoreGive(ctx.mutex);
+    return ESP_OK;
 }
 
 void config_manager_get_fsm_stats(uint32_t *prod_cycles, uint32_t *flush_cycles,
